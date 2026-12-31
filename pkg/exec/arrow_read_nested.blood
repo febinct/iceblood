@@ -195,6 +195,7 @@ priv fn decode_nested_column(
     if expected == 0 {
         return (Col { typ: logical, vals: [], nulls: false, valid: [] }, empty_words())
     }
+    charge_out(mut cur, mul_checked(expected, 8)?)?
     let bytes: Vec<u8> = []
     let ends: Vec<u64> = []
     let vals: Vec<i64> = Vec.filled<i64>(expected, 0)
@@ -204,9 +205,11 @@ priv fn decode_nested_column(
     for i in 0..expected {
         if out_nulls && !bit(out_valid, i) { continue }
         row_buf.clear()
-        let ok: bool = pack_node(parts, 0, root, i, true, mut row_buf)?
+        let limit: u64 = std.num.min(MAX_NESTED_OUT, cur.out_room)
+        let ok: bool = pack_node(parts, 0, root, i, true, limit, mut row_buf)?
         if !ok {
             if !out_nulls {
+                charge_out(mut cur, mul_checked((expected + 63) / 64, 8)?)?
                 out_nulls = true
                 out_valid = ones(expected)
             }
@@ -216,6 +219,7 @@ priv fn decode_nested_column(
         if add_checked(bytes.len(), row_buf.len())? > MAX_NESTED_OUT {
             fail bad_overflow("nested column assembled size exceeds limit")
         }
+        charge_out(mut cur, add_checked(row_buf.len(), 8)?)?
         bytes.push_bytes(row_buf)
         vals[i] = ends.len().to_i64()
         ends.push(bytes.len())
@@ -238,6 +242,7 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let kb: Buf = next_sized_buf(mut r, message, mut cur, mul_checked(n, key.byte_width())?)?
             let .Some(didx) = find_decoded_dict(r.dicts, cur.stream, id) else { fail bad_arrow("dictionary id $id missing") }
             let .Some(target) = r.dicts[didx].raw_nested.clone() else { fail bad_arrow("dictionary id $id is not nested") }
+            charge_out(mut cur, mul_checked(n, 8)?)?
             let keys: Vec<u64> = read_dict_keys(buf_view(kb, message), key, n, nulls, valid, target.len)?
             return RawNode { len: n, nulls: nulls, valid: move valid, kind: .Dict { keys: move keys, target: std.Box.new(move target) } }
         }
@@ -245,7 +250,9 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
     match f.typ {
         .Null => {
             let (n, _) = next_node(mut cur)?
-            let valid: Vec<u64> = if n > 0 { Vec.filled<u64>((n + 63) / 64, 0) } else { [] }
+            let nw: u64 = if n > 0 { (n + 63) / 64 } else { 0 }
+            charge_out(mut cur, add_checked(mul_checked(nw, 8)?, n)?)?
+            let valid: Vec<u64> = if n > 0 { Vec.filled<u64>(nw, 0) } else { [] }
             RawNode { len: n, nulls: n > 0, valid: move valid, kind: .Null }
         }
         .List { item } | .LargeList { item } => {
@@ -256,12 +263,14 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
             let offsets_slice: [u8] = buf_view(ob, message)
             validate_offsets(offsets_slice, n, child.len, large)?
+            charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
             let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, large)
             RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: move offsets, fixed_size: .None, child: std.Box.new(move child) } }
         }
         .FixedSizeList { item, size } => {
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            if size == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
             let child: RawNode = read_raw_node(mut r, message, mut cur, item.view(), depth + 1)?
             if child.len < mul_checked(n, size)? { fail bad_arrow("FixedSizeList child too short") }
             RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: [], fixed_size: .Some(size), child: std.Box.new(move child) } }
@@ -273,12 +282,14 @@ priv fn read_raw_node(mut r: ArrowReader, message: [u8], mut cur: BatchCursor, f
             let child: RawNode = read_raw_node(mut r, message, mut cur, entries.view(), depth + 1)?
             let offsets_slice: [u8] = buf_view(ob, message)
             validate_offsets(offsets_slice, n, child.len, false)?
+            charge_out(mut cur, mul_checked(add_checked(n, 1)?, 8)?)?
             let offsets: Vec<u64> = unpack_list_offsets(offsets_slice, n, false)
             RawNode { len: n, nulls: nulls, valid: move valid, kind: .List { offsets: move offsets, fixed_size: .None, child: std.Box.new(move child) } }
         }
         .Struct { fields } => {
             let (n, declared_nulls) = next_node(mut cur)?
             let (nulls, valid) = read_validity(mut r, message, mut cur, n, declared_nulls, f.nullable)?
+            if fields.len() == 0 { charge_out(mut cur, mul_checked(n, 4)?)? }
             let kids: Vec<RawNode> = Vec.with_capacity<RawNode>(fields.len())
             for cf in fields {
                 let k: RawNode = read_raw_node(mut r, message, mut cur, cf, depth + 1)?
@@ -315,7 +326,7 @@ priv fn read_raw_scalar_leaf(mut r: ArrowReader, message: [u8], mut cur: BatchCu
     let (col, words) = decode_scalar_wire(mut r, message, mut cur, f, logical, logical.kept(), n)?
     let (final_col, final_words) = if convert {
         let spec = ColSpec { field: f.clone(), logical: logical, kept: logical.kept(), nested_tree: false, enum_idx: enum_idx, convert: true }
-        convert_scalar_column(move col, move words, spec, local_enums)?
+        convert_scalar_column(mut cur, move col, move words, spec, local_enums)?
     } else { (move col, move words) }
     let nulls: bool = final_col.nulls
     let valid: Vec<u64> = final_col.valid.clone()
@@ -336,8 +347,8 @@ priv fn unpack_list_offsets(src: [u8], n: u64, large: bool) -> Vec<u64> {
 /// Appends row `row` of `node` (described by `parts[part_idx]`) into `out`.
 /// When `root` is true, omits the leading 1-byte presence tag (caller handles root nullness)
 /// and returns false if the value resolves to null (e.g. via a dictionary null entry).
-priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64, root: bool, mut out: Vec<u8>) -> bool fails { Error } {
-    if out.len() > MAX_NESTED_OUT { fail bad_overflow("nested value exceeds size limit") }
+priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64, root: bool, limit: u64, mut out: Vec<u8>) -> bool fails { Error } {
+    if out.len() > limit { fail bad_overflow("nested value exceeds size limit") }
     if node.nulls && !bit(node.valid, row) {
         if !root { out.push(0) }
         return false
@@ -347,12 +358,14 @@ priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64,
             if !root { out.push(0) }
             false
         }
-        .Dict { keys, target } => pack_node(parts, part_idx, target.view(), keys[row], root, mut out)?
+        .Dict { keys, target } => pack_node(parts, part_idx, target.view(), keys[row], root, limit, mut out)?
         .Variant { meta_col, meta_words, val_col, val_words } => {
             if !meta_col.has(row) || !val_col.has(row) { fail bad_arrow("Variant metadata or value is null") }
             let meta: [u8] = meta_words.at(meta_col.vals[row].to_u64())
             let val: [u8] = val_words.at(val_col.vals[row].to_u64())
-            let combined: Vec<u8> = Vec.with_capacity<u8>(add_checked(meta.len(), val.len())?)
+            let comb_len: u64 = add_checked(meta.len(), val.len())?
+            if add_checked(out.len(), comb_len)? > limit { fail bad_overflow("nested Variant exceeds size limit") }
+            let combined: Vec<u8> = Vec.with_capacity<u8>(comb_len)
             combined.push_bytes(meta)
             combined.push_bytes(val)
             if !variant.is_sound(combined) || variant.names_of(combined).end != meta.len() {
@@ -374,7 +387,7 @@ priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64,
             let p: view tabular.Part = parts[part_idx]
             if p.typ.is_bytes() {
                 let s: [u8] = words.at(col.vals[row].to_u64())
-                if s.len() > 0xffff_ffff { fail bad_overflow("nested string exceeds 4 GiB") }
+                if s.len() > 0xffff_ffff || add_checked(out.len(), add_checked(s.len(), 4)?)? > limit { fail bad_overflow("nested string exceeds size limit") }
                 push_u32_le(mut out, s.len().to_u32())
                 out.push_bytes(s)
             } else if scan.is_long(p.typ) {
@@ -393,7 +406,7 @@ priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64,
             let inner: Vec<u64> = tabular.parts_of(parts, part_idx)
             if inner.len() != children.len() { fail bad_arrow("Struct child count mismatch") }
             for k in 0..children.len() {
-                let _ = pack_node(parts, inner[k], children[k], row, false, mut out)?
+                let _ = pack_node(parts, inner[k], children[k], row, false, limit, mut out)?
             }
             true
         }
@@ -413,11 +426,11 @@ priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64,
             if !root { out.push(1) }
             push_u32_le(mut out, count.to_u32())
             if p.form == .Map {
-                pack_map_entries(parts, part_idx, child.view(), from, to, mut out)?
+                pack_map_entries(parts, part_idx, child.view(), from, to, limit, mut out)?
             } else {
                 let elem_part: u64 = part_idx + 1
                 for j in from..to {
-                    let _ = pack_node(parts, elem_part, child.view(), j, false, mut out)?
+                    let _ = pack_node(parts, elem_part, child.view(), j, false, limit, mut out)?
                 }
             }
             true
@@ -425,15 +438,15 @@ priv fn pack_node(parts: [tabular.Part], part_idx: u64, node: RawNode, row: u64,
     }
 }
 
-priv fn pack_map_entries(parts: [tabular.Part], map_part: u64, entries: RawNode, from: u64, to: u64, mut out: Vec<u8>) -> () fails { Error } {
+priv fn pack_map_entries(parts: [tabular.Part], map_part: u64, entries: RawNode, from: u64, to: u64, limit: u64, mut out: Vec<u8>) -> () fails { Error } {
     let inner: Vec<u64> = tabular.parts_of(parts, map_part)
     if inner.len() != 2 { fail bad_arrow("Map must have key and value parts") }
     let .Struct { children } = entries.kind else { fail bad_arrow("Map entries must be Struct") }
     if children.len() != 2 { fail bad_arrow("Map entries Struct must have 2 children") }
     for j in from..to {
         if entries.nulls && !bit(entries.valid, j) { fail bad_arrow("Map entry struct cannot be null") }
-        let _ = pack_node(parts, inner[0], children[0], j, false, mut out)?
-        let _ = pack_node(parts, inner[1], children[1], j, false, mut out)?
+        let _ = pack_node(parts, inner[0], children[0], j, false, limit, mut out)?
+        let _ = pack_node(parts, inner[1], children[1], j, false, limit, mut out)?
     }
 }
 

@@ -435,7 +435,7 @@ priv const LEAST_PIECE: u64 = 16_777_216
 priv const MOST_PIECE: u64 = 268_435_456
 
 /// Runs a statement. Also says whether all of its rows went to `flow`.
-priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, zone: str, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>, pg_wire: bool = false, said_out: Option<view std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, zone: str, text: str, values: Vec<engine.Value>, most: engine.Limits, flow: Option<view std.sync.Shared<exec.Flow>>, pg_wire: bool = false) -> Result<(engine.Answer, bool), engine.Error> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     slot.lake.with(|mut l: engine.Lake| -> Result<(engine.Answer, bool), engine.Error> {
         l.bind_caller(caller)
         defer l.clear_caller()
@@ -445,14 +445,7 @@ priv fn run_on(slot: Slot, caller: Option<auth.SecurityContext>, zone: str, text
         let before: Option<str> = if zone.len() > 0 { .Some(l.lend_zone(zone)) } else { .None }
         defer if before is .Some(z) { let _ = l.lend_zone(z) }
         try {
-            let a: engine.Answer = if said_out is .Some(_) {
-                engine.execute_noting_said(text, values, mut l, slot.pool, most, flow, said_out)?
-            } else {
-                engine.execute(text, values, mut l, slot.pool, most, flow)?
-            }
-            if said_out is .Some(cell) {
-                std.sync.Shared.with_mutex<Vec<str>, ()>(cell, |mut s: Vec<str>| { if s.len() == 0 { s = a.said.clone() } })
-            }
+            let a: engine.Answer = engine.execute(text, values, mut l, slot.pool, most, flow)?
             let .Some(f) = flow else { return .Ok((move a, false)) }
             let gone: Result<bool, engine.Error> = f.with(|x: exec.Flow| -> Result<bool, engine.Error> { try results.pour(mut a, x, std.num.clamp(most.memory / 8, LEAST_PIECE, MOST_PIECE), most.scan.workers) })
             a.close()
@@ -488,15 +481,15 @@ priv fn since_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is 
 priv fn trial_for(cfg: Config, r: Request) -> u64 { if cfg.engine && r.grant is .Some(g) { g.trial } else { 0 } }
 
 /// Carries out a statement. Nothing else uses the slot meanwhile, so it can hold on to the lake.
-priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, max_result: u64 = 0, said_out: Option<view std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None) -> (engine.Answer, bool)
+priv fn execute(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, max_result: u64 = 0) -> (engine.Answer, bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     check_affinity(s, k, r)?
-    carry_through(within, s, k, r, id, text, values, flow, flow is .None, false, max_result, said_out) catch { e => fail fault_of(e) }
+    carry_through(within, s, k, r, id, text, values, flow, flow is .None, false, max_result) catch { e => fail fault_of(e) }
 }
 
 /// The same, for who wants the engine's own error. Only a `whole` answer is all in memory.
-priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, whole: bool, pg_wire: bool = false, max_result: u64 = 0, said_out: Option<view std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None) -> (engine.Answer, bool)
+priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, whole: bool, pg_wire: bool = false, max_result: u64 = 0) -> (engine.Answer, bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error }
 {
     // Private cache counts towards what the process may hold; shared `/dev/shm` blocks do not live in `RssAnon`.
@@ -506,7 +499,7 @@ priv fn carry_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, i
     if s.cfg.engine { s.slots[k].pool.start_at(std.u64.saturating_add(memory_for(s.cfg, r), own)) }
     let w: Watched = begin_watch(s, k, r, id, within, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
-    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire, said_out) }) } else { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire, said_out) }
+    let got: Result<(engine.Answer, bool), engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<(engine.Answer, bool), engine.Error> { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire) }) } else { run_on(s.slots[k], r.caller, r.zone, text, values, most, flow, pg_wire) }
     match move got {
         .Ok(x) => {
             let (a, gone) = move x
@@ -615,11 +608,9 @@ priv fn query_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, te
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Failed }
 {
     let place: Option<otlp.Place> = d.place.clone()
-    let said_cell: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new<std.sync.Mutex<Vec<str>>>(std.sync.Mutex.new<Vec<str>>([]))
-    defer std.sync.Shared.release_mutex<Vec<str>>(move said_cell)
     scope {
         let running: std.tasks.Task<Result<Option<std.sync.Shared<Rows>>, Fault>, std.tasks.NoError> = fork {
-            let got: Result<Option<std.sync.Shared<Rows>>, Fault> = try run(place, s, r, id, text, values, .Some(flow), if r.sql_types { .Some(said_cell) } else { .None })
+            let got: Result<Option<std.sync.Shared<Rows>>, Fault> = try run(place, s, r, id, text, values, .Some(flow))
             // Readers that the failure cuts short ask for it.
             if got is .Err(f) { note_failure(s, id, f) }
             flow.with(|x: exec.Flow| { x.end(got is .Ok(_)) })
@@ -630,15 +621,14 @@ priv fn query_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, te
             return send_whole(mut c, mut d, s, r, id, text, move got) catch { Lost {} => fail .Gone, f => fail .Bad(f) }
         }
         let streams: u64 = flow.with(|x: exec.Flow| -> u64 { x.lanes() })
-        let said: Vec<str> = if r.sql_types { std.sync.Shared.with_mutex<Vec<str>, Vec<str>>(said_cell, |mut v: Vec<str>| -> Vec<str> { v.clone() }) } else { [] }
         let now: u64 = std.sys.Clock.now()
-        if !s.queries.with(|mut q: Registry| -> bool { q.offer_flow(id, flow, streams, now, r.sql_types, said) }) {
+        if !s.queries.with(|mut q: Registry| -> bool { q.offer_flow(id, flow, streams, now, r.sql_types) }) {
             flow.with(|x: exec.Flow| { x.shut() })
             drop_rows(running.join_ok())
             fail .Bad(s.queries.with(|mut q: Registry| -> Fault { q.why(id) }))
         }
         let mover: std.tasks.Task<(), std.tasks.NoError> = fork { flow.with(|x: exec.Flow| { x.set_aside(s.cfg.keep_disk) }) }
-        let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}", r.sql_types, said)
+        let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, 0, flow, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\n${if s.cfg.engine { "$FLOWS: 1\r\n" } else { "" }}", r.sql_types)
         mover.join_ok()
         drop_rows(running.join_ok())
         // Whoever cleared it away may have come before its last batches.
@@ -711,12 +701,12 @@ priv fn let_go(s: Site, id: str, k: u64) needs { objstore.Memory, std.sys.Clock,
 }
 
 /// Runs a query to its end. None if all of its rows went to `flow`.
-priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>, said_out: Option<view std.sync.Shared<std.sync.Mutex<Vec<str>>>> = .None) -> Option<std.sync.Shared<Rows>>
+priv fn run(within: Option<otlp.Place>, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>, flow: Option<view std.sync.Shared<exec.Flow>>) -> Option<std.sync.Shared<Rows>>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
 {
     let k: u64 = take_slot(s, r, id)?
     defer let_go(s, id, k)
-    let (a, gone): (engine.Answer, bool) = execute(within, s, k, r, id, text, values, flow, s.cfg.max_result_bytes, said_out) catch { f => {
+    let (a, gone): (engine.Answer, bool) = execute(within, s, k, r, id, text, values, flow, s.cfg.max_result_bytes) catch { f => {
         if flow is .Some(fl) && fl.with(|x: exec.Flow| -> bool { x.is_too_large() }) { fail result_too_large() }
         if f == cancelled() && s.queries.with(|mut q: Registry| -> bool { q.is_timed_out(id) }) { fail timed_out() }
         fail f
@@ -754,8 +744,8 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
             .Flows(flow) => {
                 if waits { s.end_wait() }
                 waits = false
-                let (sql_types, said) = s.queries.with(|mut q: Registry| -> (bool, Vec<str>) { q.flow_types(id) })
-                let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, k, flow, "Iceblood-Query-Id: $id\r\n", sql_types, said)
+                let sql_types: bool = s.queries.with(|mut q: Registry| -> bool { q.flow_sql_types(id) })
+                let sent: Result<bool, Lost> = try send_flow(mut c, mut d, s, r, id, k, flow, "Iceblood-Query-Id: $id\r\n", sql_types)
                 exec.drop_flow(move flow)
                 return sent?
             }
@@ -770,10 +760,10 @@ priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -
 }
 
 /// Sends stream `k` of a result whose query may still run. The caller has claimed it.
-priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, flow: std.sync.Shared<exec.Flow>, headers: str, sql_types: bool, said: [str]) -> bool
+priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, flow: std.sync.Shared<exec.Flow>, headers: str, sql_types: bool) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost }
 {
-    let sent: Result<bool, Lost> = flow.with(|x: exec.Flow| -> Result<bool, Lost> { try send_flowing(mut c, mut d, s, r, k, x, headers, sql_types, said) })
+    let sent: Result<bool, Lost> = flow.with(|x: exec.Flow| -> Result<bool, Lost> { try send_flowing(mut c, mut d, s, r, k, x, headers, sql_types) })
     let whole: bool = sent is .Ok(true)
     if !whole && flow.with(|x: exec.Flow| -> bool { x.lose(k) }) {
         // Nobody reads any of it. Under the lock, so that the slot can't have gone on to another query.
@@ -785,11 +775,11 @@ priv fn send_flow(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64
     sent?
 }
 
-priv fn send_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, k: u64, f: exec.Flow, headers: str, sql_types: bool, said: [str]) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+priv fn send_flowing(mut c: Conn, mut d: Desk, s: Site, r: Request, k: u64, f: exec.Flow, headers: str, sql_types: bool) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     let h: exec.Heading = f.heading()
     push_head(mut d.head, r, headers)
     let sch: arrow.Schema = if sql_types {
-        results.schema_with_sql(h.names, h.types, h.shapes, said)
+        results.schema_with_sql(h.names, h.types, h.shapes, h.said)
     } else {
         results.schema(h.names, h.types, h.shapes)
     }

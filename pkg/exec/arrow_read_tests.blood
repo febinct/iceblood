@@ -603,15 +603,305 @@ test "ArrowReader never traps on flipped or truncated valid streams" (seed: u64)
             std.bytes.store_u32_le_slice(mut sl, idx, v)
         }
         if (try read_all_stream(mut_buf)) is .Ok((r, bs)) {
-            let (ns, ts, _) = r.columns()
+            let (ns, ts, shapes) = r.columns()
+            let enums = r.enums()
             assert ns.len() == ts.len()
             for (rows, ds) in bs {
                 assert rows.cols.len() == ts.len()
                 assert ds.len() == ts.len()
+                let _ = arrow_exercise_batch(ts, shapes, enums, rows, ds, 256)
             }
         }
     }
     assert corpus.len() == 6
+}
+
+test "ArrowReader exercises printing, comparison, and hashing across valid vectors" {
+    let corpus: Vec<Vec<u8>> = [
+        vec_pyarrow_scalars(),
+        vec_pyarrow_scalars_lz4(),
+        vec_pyarrow_scalars_zstd(),
+        vec_pyarrow_nested(),
+        vec_pyarrow_sliced(),
+        vec_pyarrow_sql_types(),
+    ]
+    for wire in corpus {
+        let (r, bs) = read_all_stream(wire)?
+        let (_, ts, shapes) = r.columns()
+        let enums = r.enums()
+        for (rows, ds) in bs {
+            let _ = arrow_exercise_batch(ts, shapes, enums, rows, ds, 256)
+        }
+    }
+}
+
+priv fn make_schema_msg(move fields: Vec<arrow.Field>) -> Vec<u8> fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = arrow.write_schema_message(mut out, arrow.Schema.new(move fields), arrow.IpcWriteOptions {})?
+    out.view_of().to_vec()
+}
+
+priv fn finish_batch_msg(mut body: arrow.BatchBody, rows: u64) -> Vec<u8> fails { arrow.Error } {
+    let head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.finish(rows, mut head)?
+    head.push_bytes(body.bytes())
+    head.view_of().to_vec()
+}
+
+priv fn err_text(res: Result<(Rows, Vec<parquet.StrTable>), Error>) -> str {
+    match res {
+        .Ok(_) => ""
+        .Err(e) => "$e"
+    }
+}
+
+test "ArrowReader bounds decoded output for zero-buffer and high-expansion batches" {
+    // 1. Single Null column of 2^31 - 1 rows (0 body bytes, would allocate >16 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("n", .Null, true)])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 0x7fff_ffff
+        body.node(n, n)
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 2. 10,000 Null columns of 1,000,000 rows each (0 body bytes, would allocate ~80 GiB).
+    {
+        let fields: Vec<arrow.Field> = [arrow.Field.new("c$i", .Null, true) for i in 0..10_000]
+        let r = ArrowReader.start(make_schema_msg(move fields)?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1_000_000
+        for _ in 0..10_000 { body.node(n, n) }
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 3. FixedSizeBinary(0) with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("z", .FixedSizeBinary { byte_width: 0 }, true)])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 4. FixedSizeList(0) with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let item = arrow.Field.new("item", .Int64, true)
+        let f = arrow.Field.new("fl", .FixedSizeList { item: std.Box.new(move item), list_size: 0 }, true)
+        let r = ArrowReader.start(make_schema_msg([move f])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.node(0, 0)
+        body.begin(); body.end()
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 5. Empty Struct {} with 2^28 rows (0 body bytes, would allocate >2 GiB).
+    {
+        let f = arrow.Field.new("st", .Struct { fields: [] }, true)
+        let r = ArrowReader.start(make_schema_msg([move f])?)?
+        let body = arrow.BatchBody.new(.None)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 6. Bool column with 2^28 rows (compressed bitmap is tiny; 64x expansion to i64 vals > 1 GiB).
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("b", .Boolean, true)])?)?
+        let body = arrow.BatchBody.new(.Lz4Frame)
+        let n: u64 = 1u64 << 28
+        body.node(n, 0)
+        body.begin(); body.end()
+        body.begin()
+        let zeros: Vec<u8> = Vec.filled<u8>(n / 8, 0)
+        body.out.push_bytes(zeros)
+        body.end()
+        let msg = finish_batch_msg(mut body, n)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+    // 7. Dictionary amplification: 120 columns sharing one 10 MiB dictionary -> 1.2 GiB > 1 GiB.
+    {
+        let fields: Vec<arrow.Field> = [
+            arrow.Field.new_dict(
+                "d$i",
+                .Dictionary { key_type: .Int32, value_type: std.Box.new(arrow.DataType.Utf8), ordered: false },
+                true,
+                1,
+            )
+            for i in 0..120
+        ]
+        let schema = arrow.Schema.new(move fields)
+        let s_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = arrow.write_schema_message(mut s_bytes, schema, arrow.IpcWriteOptions {})?
+        let r = ArrowReader.start(s_bytes.view_of())?
+
+        // Build one dictionary batch with a single 10 MiB string.
+        let one_big: Vec<u8> = Vec.filled<u8>(10_000_000, 97u8)
+        let vb = arrow.StringBuilder.new()
+        vb.append(std.bytes.to_str(one_big)?)?
+        let kb = std.bytes.Bytes.new()
+        kb.push_u32_le(0u32)
+        let dict_arr: arrow.Array = arrow.Array.Dictionary(arrow.DictionaryArray.from_parts(
+            .Int32, false,
+            arrow.PrimitiveArray.from_parts(.Int32, arrow.Buffer.from_bytes(move kb), arrow.NullBuffer.none(1), 0, 1)?,
+            vb.finish(),
+        )?)
+        let one_schema = arrow.Schema.new([
+            arrow.Field.new_dict(
+                "d0",
+                .Dictionary { key_type: .Int32, value_type: std.Box.new(arrow.DataType.Utf8), ordered: false },
+                true,
+                1,
+            ),
+        ])
+        let db = arrow.RecordBatch.new(one_schema.clone(), [move dict_arr])?
+        let st: std.bytes.Bytes = arrow.write_stream(one_schema, [move db])?
+        let opts = arrow.IpcReadOptions {}
+        let m0 = arrow.parse_encapsulated_message(st.view_of(), 0, opts)?.get()?
+        let dm = arrow.parse_encapsulated_message(st.view_of(), m0.next_pos, opts)?.get()?
+        r.dictionary(st.view_of()[m0.next_pos..dm.next_pos], 0)?
+
+        let body = arrow.BatchBody.new(.None)
+        for _ in 0..120 {
+            body.node(1, 0)
+            body.begin(); body.end()
+            body.begin(); body.out.push_u32_le(0u32); body.end()
+        }
+        let msg = finish_batch_msg(mut body, 1)?
+        assert (try r.batch(msg, 0)) is .Err(.Overflow { .. })
+    }
+}
+
+test "ArrowReader rejects out-of-domain values and names the offending column" {
+    // 1. DECIMAL(9, 2): 100-bit value and 10^9 must fail naming column; ±999_999_999 succeeds with empty high.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("price_amt", .Decimal128 { precision: 9, scale: 2 }, true)])?)?
+        // 100-bit value (lo=1, hi=1 << 36)
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(1); b1.out.push_u64_le(1u64 << 36); b1.end()
+        let e1 = err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0))
+        assert e1.contains("price_amt")
+
+        // Exact boundary 10^9 (out of range for DECIMAL(9, 2))
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(1, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le(1_000_000_000); b2.out.push_u64_le(0); b2.end()
+        let e2 = err_text(try r.batch(finish_batch_msg(mut b2, 1)?, 0))
+        assert e2.contains("price_amt")
+
+        // Valid boundaries -999_999_999 and +999_999_999: must succeed with high.len() == 0
+        let b3 = arrow.BatchBody.new(.None)
+        b3.node(2, 0); b3.begin(); b3.end()
+        b3.begin()
+        b3.out.push_u64_le((-999_999_999i64).to_u64()); b3.out.push_u64_le((-1i64).to_u64())
+        b3.out.push_u64_le(999_999_999); b3.out.push_u64_le(0)
+        b3.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b3, 2)?, 0)?
+        assert rows.cols[0].high.len() == 0
+        assert rows.cols[0].vals == [-999_999_999, 999_999_999]
+    }
+    // 2. DECIMAL(20, 2): 10^20 fails naming column; 10^20 - 1 succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("big_dec", .Decimal128 { precision: 20, scale: 2 }, true)])?)?
+        let ten20 = Wide.of(10_000_000_000).mul(Wide.of(10_000_000_000)).get()?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(ten20.lo); b1.out.push_u64_le(ten20.hi.to_u64()); b1.end()
+        let e1 = err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0))
+        assert e1.contains("big_dec")
+
+        let ok_w = ten20.sub(Wide.of(1)).get()?
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(1, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le(ok_w.lo); b2.out.push_u64_le(ok_w.hi.to_u64()); b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 1)?, 0)?
+        assert rows.cols[0].at(0) == ok_w
+    }
+    // 3. DATE: i32::MIN fails naming column; ±FAR_DAY succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("ship_dt", .Date32, true)])?)?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u32_le(0x8000_0000u32); b1.end()
+        assert err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0)).contains("ship_dt")
+
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(2, 0); b2.begin(); b2.end()
+        b2.begin()
+        b2.out.push_u32_le((-FAR_DAY).to_i32().to_u32())
+        b2.out.push_u32_le(FAR_DAY.to_i32().to_u32())
+        b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 2)?, 0)?
+        assert rows.cols[0].vals == [-FAR_DAY, FAR_DAY]
+    }
+    // 4. TIME (us) and TIME_NS: < 0 and > 24h fail naming column; 0 and 24h succeed.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("open_tm", .Time64 { unit: .Microsecond }, true)])?)?
+        for bad_v in [-1i64, DAY_MICROS + 1] {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin(); b.out.push_u64_le(bad_v.to_u64()); b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("open_tm")
+        }
+        let ok = arrow.BatchBody.new(.None)
+        ok.node(2, 0); ok.begin(); ok.end()
+        ok.begin(); ok.out.push_u64_le(0); ok.out.push_u64_le(DAY_MICROS.to_u64()); ok.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut ok, 2)?, 0)?
+        assert rows.cols[0].vals == [0, DAY_MICROS]
+    }
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("open_ns", .Time64 { unit: .Nanosecond }, true)])?)?
+        for bad_v in [-1i64, DAY_NANOS + 1] {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin(); b.out.push_u64_le(bad_v.to_u64()); b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("open_ns")
+        }
+        let ok = arrow.BatchBody.new(.None)
+        ok.node(2, 0); ok.begin(); ok.end()
+        ok.begin(); ok.out.push_u64_le(0); ok.out.push_u64_le(DAY_NANOS.to_u64()); ok.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut ok, 2)?, 0)?
+        assert rows.cols[0].vals == [0, DAY_NANOS]
+    }
+    // 5. TIMESTAMP (us and ns): i64::MIN fails naming column; ±FAR succeeds.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("evt_ts", .Timestamp { unit: .Microsecond, timezone: .None }, true)])?)?
+        let b1 = arrow.BatchBody.new(.None)
+        b1.node(1, 0); b1.begin(); b1.end()
+        b1.begin(); b1.out.push_u64_le(std.i64.MIN.to_u64()); b1.end()
+        assert err_text(try r.batch(finish_batch_msg(mut b1, 1)?, 0)).contains("evt_ts")
+
+        let b2 = arrow.BatchBody.new(.None)
+        b2.node(2, 0); b2.begin(); b2.end()
+        b2.begin(); b2.out.push_u64_le((-FAR).to_u64()); b2.out.push_u64_le(FAR.to_u64()); b2.end()
+        let (rows, _) = r.batch(finish_batch_msg(mut b2, 2)?, 0)?
+        assert rows.cols[0].vals == [-FAR, FAR]
+    }
+    // 6. INTERVAL: i32::MIN months, i32::MIN days, i64::MIN nanos each fail naming column.
+    {
+        let r = ArrowReader.start(make_schema_msg([arrow.Field.new("dur_iv", .IntervalMonthDayNano, true)])?)?
+        let cases: Vec<(u32, u32, u64)> = [
+            (0x8000_0000u32, 0u32, 0u64),
+            (0u32, 0x8000_0000u32, 0u64),
+            (0u32, 0u32, std.i64.MIN.to_u64()),
+        ]
+        for (m, d, ns) in cases {
+            let b = arrow.BatchBody.new(.None)
+            b.node(1, 0); b.begin(); b.end()
+            b.begin()
+            b.out.push_u32_le(m); b.out.push_u32_le(d); b.out.push_u64_le(ns)
+            b.end()
+            assert err_text(try r.batch(finish_batch_msg(mut b, 1)?, 0)).contains("dur_iv")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
