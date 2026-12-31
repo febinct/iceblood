@@ -267,7 +267,7 @@ priv fn Context.run_remote_once(mut cx: Context, p: Pipeline, stop: u64, cut: Op
 /// Runs a standalone whole-statement remote query (whose column names and types are not known until the server
 /// sends its Arrow schema message) through the exact same streaming execution engine as [[Source.Remote]].
 /// Returns `(table_id, column_ids, stats)`.
-pub fn run_remote_query(mut cx: Context, rem: RemoteSource, pool: objstore.Pool, outlet: Option<view Outlet> = .None) -> (u64, Vec<u64>, RemoteStats)
+pub fn run_remote_query(mut cx: Context, rem: RemoteSource, pool: objstore.Pool, outlet: Option<view Outlet> = .None, flow: Option<view std.sync.Shared<Flow>> = .None) -> (u64, Vec<u64>, RemoteStats)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let flags: Flags = flags_of(pool)
@@ -275,19 +275,26 @@ pub fn run_remote_query(mut cx: Context, rem: RemoteSource, pool: objstore.Pool,
     let hc: HeldClient = acquire_remote_client(rem, || is_set(flags.halt) || is_set(cx.result_over))?
     match move hc {
         .Pooled { lease, live } => {
-            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut live.conn, flags, outlet, start_ns)
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut live.conn, flags, outlet, flow, start_ns)
             restore_server_lease(move lease, move live)
             res?
         }
         .Fresh { conn } => {
-            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut conn, flags, outlet, start_ns)
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_on(mut cx, rem, mut conn, flags, outlet, flow, start_ns)
             conn.close()
             res?
         }
     }
 }
 
-priv fn run_remote_query_on(mut cx: Context, rem: RemoteSource, mut conn: client.Client, flags: Flags, outlet: Option<view Outlet>, start_ns: u64) -> (u64, Vec<u64>, RemoteStats)
+priv fn has_nested_hugeint(types: [Type], shapes: [Vec<tabular.Part>]) -> bool {
+    for t in types {
+        if t is .Nested(k) && shapes[k.to_u64()].any(|p: tabular.Part| -> bool { p.detail == "HUGEINT" }) { return true }
+    }
+    false
+}
+
+priv fn run_remote_query_on(mut cx: Context, rem: RemoteSource, mut conn: client.Client, flags: Flags, outlet: Option<view Outlet>, flow: Option<view std.sync.Shared<Flow>>, start_ns: u64) -> (u64, Vec<u64>, RemoteStats)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let qid: str = client.new_query_id() catch { e => fail .Remote { server: rem.server.clone(), error: e } }
@@ -321,6 +328,38 @@ priv fn run_remote_query_on(mut cx: Context, rem: RemoteSource, mut conn: client
             fail e
         }
     }
+    if outlet is .None && flow is .Some(f) && !rem.ordered && !has_nested_hugeint(types, shapes) {
+        let heading = Heading { names: names.clone(), types: types.clone(), said: said.clone(), shapes: shapes.clone() }
+        f.with(|x: Flow| {
+            x.head(heading)
+            x.open()
+        })
+        if (try Outlet.to_flow(f, names.len())) is .Ok(o) {
+            let res: Result<(u64, Vec<u64>, RemoteStats), Error> = try run_remote_query_body(mut cx, rem, mut conn, move q, move reader, flags, .Some(o), start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)
+            o.close()
+            return res?
+        }
+    }
+    run_remote_query_body(mut cx, rem, mut conn, move q, move reader, flags, outlet, start_ns, est_rows, exact_rows, move names, move types, move shapes, move enums, move said)?
+}
+
+priv fn run_remote_query_body(
+    mut cx: Context,
+    rem: RemoteSource,
+    mut conn: client.Client,
+    move q: client.Query,
+    move reader: ArrowReader,
+    flags: Flags,
+    outlet: Option<view Outlet>,
+    start_ns: u64,
+    est_rows: Option<u64>,
+    exact_rows: Option<i64>,
+    move names: Vec<str>,
+    move types: Vec<Type>,
+    move shapes: Vec<Vec<tabular.Part>>,
+    move enums: Vec<Vec<str>>,
+    move said: Vec<str>,
+) -> (u64, Vec<u64>, RemoteStats) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let ids: Vec<u64> = [c for c in 0..names.len()]
     cx.shapes = shapes.clone()
     let bound_rem: RemoteSource = RemoteSource { ids: ids.clone(), types: types.clone(), ..rem.clone() }
@@ -498,6 +537,16 @@ priv fn Context.drive_remote_opened(
     (move ws, move st)
 }
 
+/// Remaps per-stream `ArrowReader` nested shape indices to the query's `cx.shapes` indices in `expected`.
+priv fn remap_nested_types(mut rows: Rows, expected: [Type]) {
+    if expected.len() != rows.cols.len() { return }
+    for i in 0..expected.len() {
+        if expected[i] is .Nested(_) && rows.cols[i].typ is .Nested(_) {
+            rows.cols[i].typ = expected[i]
+        }
+    }
+}
+
 /// Ordered single-worker streaming decode using `Query.next_until` (preserves server row order).
 priv fn Context.drive_remote_ordered(
     cx: Context,
@@ -550,6 +599,7 @@ priv fn Context.drive_remote_ordered(
                     }
                     let bn: u64 = b_rows.n
                     if bn == 0 { continue }
+                    remap_nested_types(mut b_rows, rem.types)
                     if first_row_ns == 0 { first_row_ns = std.perf.now_ns() - start_ns }
                     total_rows += bn
                     w.chunk = move b_rows
@@ -560,7 +610,7 @@ priv fn Context.drive_remote_ordered(
                     if line_up {
                         if outlet is .Some(o) {
                             w.leave_run(cx, o)
-                            if !o.settle(w.branch, stretch_idx, cx.workers, false) || !o.relieve() {
+                            if !o.settle(w.branch, stretch_idx, 1, false) || !o.relieve() {
                                 w.stop(.Disk { what: "the rows can't be written" })
                                 break
                             }
@@ -682,6 +732,7 @@ priv fn Context.drive_split_readers(
                         }
                         let bn: u64 = b_rows.n
                         if bn == 0 { continue }
+                        remap_nested_types(mut b_rows, rem.types)
                         if first_row_ns.load(.Relaxed) == 0 {
                             let dt: u64 = std.num.max(std.perf.now_ns() - start_ns, 1)
                             let _ = first_row_ns.compare_exchange(0u64, dt, .Relaxed, .Relaxed)

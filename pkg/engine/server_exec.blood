@@ -251,9 +251,27 @@ priv fn remote_runner(move ctx: exec.Context, opt: scan.ScanOptions) -> Runner {
     }
 }
 
+/// Whether a whole-routed statement requires server row order to be preserved across streams.
+priv fn statement_needs_order(s: sql.Statement) -> bool {
+    match s {
+        .Query { query } => query_needs_order(query),
+        _ => true,
+    }
+}
+
+priv fn query_needs_order(q: sql.Query) -> bool {
+    if q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { return true }
+    match q.body {
+        .Values { .. } => true,
+        .Nested { query } => query_needs_order(query),
+        _ => false,
+    }
+}
+
 /// Runs a statement routed whole to an attached iceblood server using the shared streaming
-/// [[exec.run_remote_query]] pipeline source (`told: true`, `ordered: true`), gaining automatic
-/// `--memory` spilling, `--max-result`, cancellation, and connection pooling.
+/// [[exec.run_remote_query]] pipeline source (`told: true`), gaining automatic
+/// `--memory` spilling, `--max-result`, cancellation, parallel multi-stream decoding,
+/// direct `Flow` streaming, and connection pooling.
 priv fn run_remote_statement(
     j: Job,
     s: sql.Statement,
@@ -261,6 +279,7 @@ priv fn run_remote_statement(
     plan: RoutePlan,
     mut lake: Lake,
     pool: objstore.Pool,
+    flow: Option<view std.sync.Shared<exec.Flow>> = .None,
 ) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let .Remote { server, sql: sent_sql, writes } = plan.route else {
         fail said("internal error: run_remote_statement called on local route")
@@ -296,6 +315,7 @@ priv fn run_remote_statement(
     }
     if j.limits.max_result > 0 { ctx.limit_result(j.limits.max_result) }
 
+    let ordered: bool = statement_needs_order(s)
     let rem = exec.RemoteSource {
         server: server.name.clone(),
         config: sm.config.clone(),
@@ -306,13 +326,14 @@ priv fn run_remote_statement(
         ids: [],
         types: [],
         told: true,
-        ordered: true,
+        ordered: ordered,
         max_streams: std.num.max(max_streams, 1),
         sql_types: true,
     }
 
-    let ran: Result<(u64, Vec<u64>, exec.RemoteStats), exec.Error> = try exec.run_remote_query(mut ctx, rem, pool)
-    let too_large: bool = ctx.result_too_large()
+    let use_flow: Option<view std.sync.Shared<exec.Flow>> = if !ordered && s is .Query { .. } { flow } else { .None }
+    let ran: Result<(u64, Vec<u64>, exec.RemoteStats), exec.Error> = try exec.run_remote_query(mut ctx, rem, pool, .None, use_flow)
+    let too_large: bool = ctx.result_too_large() || (use_flow is .Some(f) && f.with(|x: exec.Flow| -> bool { x.is_too_large() }))
     match move ran {
         .Err(e) => {
             ctx.close_quickly()
