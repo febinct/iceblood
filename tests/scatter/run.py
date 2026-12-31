@@ -52,7 +52,6 @@ QUERIES = [
     "SELECT count(*), sum(v), min(d), max(d) FROM s.t",
     "SELECT count(*) FROM s.t",
     "SELECT g, count(*) FROM s.t WHERE v > 500 GROUP BY g ORDER BY g",
-    "SELECT sum(v) FROM s.t WHERE g = 'none'",
     "SELECT count(*), min(w), max(w) FROM s.t WHERE d >= DATE '2026-03-01'",
     "SELECT g, h, count(*), sum(x) FROM s.t GROUP BY g, h ORDER BY g, h",
     "SELECT count(*) AS n FROM s.t WHERE v BETWEEN 100 AND 200 HAVING count(*) > 0",
@@ -61,7 +60,9 @@ QUERIES = [
     "SELECT avg(x), avg(v * 2), count(*) FROM s.t",
     "SELECT g, h, sum(x), avg(x), avg(v), count(*), min(d) FROM s.t WHERE d <= DATE '2026-04-01' GROUP BY g, h ORDER BY g, h",
     "SELECT g, avg(v) AS a FROM s.t GROUP BY g HAVING avg(v) > 490 ORDER BY g",
-    "SELECT avg(x) FROM s.t WHERE g = 'none'",
+    # Filters that rule out files by their bounds: only the files left are split, and the answer is the same. See PRUNED.
+    "SELECT count(*), sum(v), avg(x) FROM s.t WHERE k >= 22000",
+    "SELECT g, count(*) FROM s.t WHERE k < 9000 OR k >= 31000 GROUP BY g ORDER BY g",
     # Joins where each row of the big table makes at most one row: the small side is read whole by every node.
     "SELECT d.label, count(*), sum(t.v), avg(t.x) FROM s.t t JOIN s.dim d ON t.h = d.h GROUP BY d.label ORDER BY d.label",
     "SELECT d.label, count(*), count(d.w) FROM s.t t LEFT JOIN s.dim d ON t.h = d.h AND d.w > 15 GROUP BY d.label ORDER BY d.label",
@@ -78,6 +79,12 @@ QUERIES = [
     "SELECT t.k, d.label FROM s.t t JOIN s.dim d ON t.h = d.h WHERE d.w > 15 ORDER BY t.v, t.k LIMIT 8",
     "SELECT k FROM s.t WHERE g = 'a' ORDER BY k DESC LIMIT 9500",
 ]
+# Queries of QUERIES whose filters rule out files of s.t by their bounds, with those filters: their fragments must name every
+# file that holds a row the filter wants, and fewer than all.
+PRUNED = {
+    "SELECT count(*), sum(v), avg(x) FROM s.t WHERE k >= 22000": "k >= 22000",
+    "SELECT g, count(*) FROM s.t WHERE k < 9000 OR k >= 31000 GROUP BY g ORDER BY g": "k < 9000 OR k >= 31000",
+}
 # Not scattered: no exact partial result, or no aggregate right over the scan. They must still be right.
 # Shapes that stay on one node, each with the reason `EXPLAIN ANALYZE` must give.
 LOCAL = [
@@ -89,13 +96,16 @@ LOCAL = [
     ("SELECT k FROM s.t ORDER BY k LIMIT 20000", "LIMIT and OFFSET of 20000 rows, over the 10000"),
     # The big table on a side whose rows a join doesn't keep alone, inside a subquery that is checked, or read twice: the
     # small table is the one left to split, and it has one file.
-    ("SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file"),
+    ("SELECT d.label, count(t.k) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file that its filters may read"),
     # count(*) counts the small side's unmatched rows, which every node would add again if this were scattered.
-    ("SELECT d.label, count(*) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file"),
+    ("SELECT d.label, count(*) FROM s.dim d LEFT JOIN s.t t ON t.h = d.h GROUP BY d.label ORDER BY d.label", "s.dim, the table to split, has 1 data file that its filters may read"),
     ("SELECT count(*) FROM s.t t FULL JOIN s.dim d ON t.h = d.h", "each table it reads may give a row more than once"),
-    ("SELECT count(*) FROM s.dim d WHERE EXISTS (SELECT 1 FROM s.t t WHERE t.h = d.h)", "s.dim, the table to split, has 1 data file"),
-    ("SELECT count(*) FROM s.dim d WHERE d.h NOT IN (SELECT h FROM s.t)", "s.dim, the table to split, has 1 data file"),
+    ("SELECT count(*) FROM s.dim d WHERE EXISTS (SELECT 1 FROM s.t t WHERE t.h = d.h)", "s.dim, the table to split, has 1 data file that its filters may read"),
+    ("SELECT count(*) FROM s.dim d WHERE d.h NOT IN (SELECT h FROM s.t)", "s.dim, the table to split, has 1 data file that its filters may read"),
     ("SELECT sum(v) FROM s.wide", "a sum of decimals of 30 digits"),
+    # Filters that no file's bounds allow: there is nothing to split, and the node answers from no files.
+    ("SELECT sum(v) FROM s.t WHERE g = 'none'", "s.t, the table to split, has 0 data files that its filters may read"),
+    ("SELECT avg(x) FROM s.t WHERE g = 'none'", "s.t, the table to split, has 0 data files that its filters may read"),
 ]
 
 
@@ -143,7 +153,13 @@ def main():
         frags = re.findall(r'REMOTE (n\d): (.*)', plan)
         named = [f for _, sql in frags for f in re.findall(r"'([^']*\.parquet)'", sql)]
         check(f'scattered over the three nodes: {q}', sorted(n for n, _ in frags) == ['n1', 'n2', 'n3'], plan[-800:] or err)
-        check(f'each file goes to one node: {q}', len(named) == len(set(named)) and len(named) >= 9, named)
+        if q in PRUNED:
+            holding = {l for l in cli(wh, f"SELECT DISTINCT filename FROM s.t WHERE {PRUNED[q]}")[1].splitlines() if l.endswith('.parquet')}
+            every = {l for l in cli(wh, "SELECT DISTINCT filename FROM s.t")[1].splitlines() if l.endswith('.parquet')}
+            check(f'each file goes to one node, those the filter may read: {q}', len(named) == len(set(named)) and holding <= set(named) < every,
+                  (sorted(holding - set(named)), len(named), len(every)))
+        else:
+            check(f'each file goes to one node: {q}', len(named) == len(set(named)) and len(named) >= 9, named)
         check(f'every fragment pins one snapshot: {q}', len({re.search(r'AT \(VERSION => (\d+)\)', s).group(1) for _, s in frags if 'AT (VERSION' in s}) == 1 and all('AT (VERSION' in s for _, s in frags), frags)
     for q, why in LOCAL:
         _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)

@@ -149,7 +149,7 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
     let files: Vec<(str, u64)> = match slice_files(r, table) { .Ok(f) => f, .Err(why) => { return .Err("$name $why") } }
     if servers.len() < 2 { return .Err("$SCATTER_SETTING names one server") }
     let n: u64 = std.num.min(servers.len(), files.len())
-    if n < 2 { return .Err("$name, the table to split, has ${files.len()} data file${if files.len() == 1 { "" } else { "s" }}") }
+    if n < 2 { return .Err("$name, the table to split, has ${files.len()} data file${if files.len() == 1 { "" } else { "s" }} that its filters may read") }
     let owner: Vec<u64> = by_size(files, n)
     let frags: Vec<(u64, Vec<str>)> = scatter_fragments(files, owner, n, SCATTER_NAMES_BYTES)
     if frags.len() > SCATTER_FRAGMENTS_MAX { return .Err("the ${files.len()} files of $name would take ${frags.len()} fragments, over $SCATTER_FRAGMENTS_MAX") }
@@ -328,7 +328,8 @@ priv fn scatter_fragments(files: Vec<(str, u64)>, owner: Vec<u64>, n: u64, budge
 /// What naming file `name` adds to a fragment: the name quoted, and the comma after it.
 priv fn scatter_named_bytes(name: str) -> u64 { name.len() + 4 }
 
-/// The data files of local Iceberg table `table` at its snapshot and their bytes, sorted by name, if all of them are known.
+/// The data files of local Iceberg table `table` at its snapshot that its scan's filters may read, and their bytes, sorted by
+/// name, if all of them are known.
 priv fn slice_files(r: Runner, table: u64) -> Result<Vec<(str, u64)>, str> {
     if table >= r.tables.len() || table >= r.stats.len() { return .Err("has no statistics") }
     let t: view TableInfo = r.tables[table]
@@ -339,9 +340,19 @@ priv fn slice_files(r: Runner, table: u64) -> Result<Vec<(str, u64)>, str> {
     // Manifests left unread have no file the scan could read: none that are live, or none in the partitions it reads.
     // Leaving their files out of the slices is exact. Manifests put off for later, `partly`, are another matter.
     if st.partly { return .Err("has manifests its statistics put off reading") }
-    let out: Vec<(str, u64)> = [(e.url.clone(), e.size) for e in st.files if e.content == .Data]
+    // Files that the scan's filters rule out by their partition and column bounds give no rows: leaving them out keeps
+    // a node from reading them, and from opening the table only to find nothing. Each fragment still has the filters.
+    let out: Vec<(str, u64)> = [(e.url.clone(), e.size) for e in st.files if e.content == .Data && may_give_rows(t.table, e, st.scans)]
     out.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) }
     .Ok(move out)
+}
+
+/// Whether data file `e` may hold a row that one of `scans`' filters wants: all may when they have none, as
+/// [[TableStats.scans]] says. The scan's own test, [[tabular.entry_may_match]].
+priv fn may_give_rows(t: tabular.Table, e: tabular.Entry, scans: Vec<Vec<tabular.Pred>>) -> bool {
+    if scans.len() == 0 { return true }
+    let .Some(spec) = t.spec(e.spec_id) else { return true }
+    scans.any(|ps: Vec<tabular.Pred>| -> bool { tabular.entry_may_match(t, spec, e, ps) })
 }
 
 /// `remotes` with a live endpoint for each of `servers` too, which statements don't name. A name that no attached server has
