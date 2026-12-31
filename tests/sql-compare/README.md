@@ -95,6 +95,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `small_steps.py BIN SEED N`: chains of three to nine CTEs over at most 40 rows, with expressions of eight types, `NULL` constants, `TRY`, groupings, windows and joins at each step. Pipelines hand their registers on and must not see what the last one left there.
 - `recursion.py BIN SEED N`: recursive queries of up to 150 small steps, over numbers, texts, nulls, joins and aggregates.
 - `recursive_steps.py BIN SEED N`: recursive queries whose steps are whole queries: `WITH` queries read several times, laterals, the same subquery in several places, and lists, structs and maps in another type than the base's.
+- `recursive_readers.py BIN SEED N`: recursive queries (`UNION ALL` and `UNION`) whose outer readers filter on CTE columns, read few or zero columns, use `LIMIT`, or add a second outer reader, against DuckDB.
 - `outer_ctes.py BIN SEED N`: non-recursive laterals and correlated subqueries with chains of `WITH` queries that read the outer row and each other, over tables with duplicate and NULL outer values, against DuckDB.
 - `nested_recursion.py BIN SEED N`: recursive queries with `INTEGER[]`, `INTEGER[][]`, `VARCHAR[]`, `STRUCT` with a list, and `MAP` columns across `UNION`, `UNION ALL` and `USING KEY`, with 1 and 4 workers and `--memory 100`.
 - `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
