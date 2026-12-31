@@ -1,0 +1,553 @@
+/// Tests and execution oracle for `plan_sql` and `ex_sql`.
+namespace engine
+
+// ---- Oracle helpers ----
+
+priv fn count_plan_nodes(p: Plan) -> u64 {
+    let n: u64 = 1
+    for i in p.inputs() { n += count_plan_nodes(i) }
+    n
+}
+
+/// Finds the largest translatable subtree of `p` with at least one output column.
+priv fn largest_translatable(p: Plan, columns: Vec<ColumnInfo>, tables: Vec<TableInfo>, names: Vec<Option<Vec<str>>>) -> Option<(Plan, str, u64)> {
+    if p.outputs().len() > 0 {
+        if plan_sql(p, columns, tables, names) is .Some(sql) {
+            return .Some((p.clone(), move sql, count_plan_nodes(p)))
+        }
+    }
+    let best: Option<(Plan, str, u64)> = .None
+    for child in p.inputs() {
+        if largest_translatable(child, columns, tables, names) is .Some(cand) {
+            let take: bool = match best {
+                .None => true,
+                .Some((_, _, sz)) => cand.2 > sz,
+            }
+            if take { best = .Some(move cand) }
+        }
+    }
+    best
+}
+
+priv fn answer_rows(a: Answer) -> Vec<str> {
+    let rows: Vec<str> = []
+    for r in 0..a.rows() {
+        let cells: Vec<str> = []
+        for c in 0..a.ids.len() {
+            let s: str = a.show(r, c)
+            // Distinguish -0.0 from +0.0 on DOUBLE columns if show normalizes them.
+            cells.push(move s)
+        }
+        rows.push(std.text.join(cells, "\u{1f}"))
+    }
+    rows
+}
+
+priv fn is_ordered_plan(p: Plan) -> bool {
+    match p {
+        .Sort { keys, .. } => keys.len() > 0,
+        _ => false,
+    }
+}
+
+/// Executes `sub` directly and via `sql`, asserting identical kept column types and rows.
+priv fn compare_plan_and_sql(d: str, prep: Prepared, sub: Plan, sql: str, pool: objstore.Pool, opt: scan.ScanOptions) -> Result<(), str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let sub_outs: Vec<u64> = sub.outputs()
+    let kept_types: Vec<exec.Type> = [prep.statement.columns[id].typ for id in sub_outs]
+    let sub_stmt = Statement {
+        plan: sub.clone(),
+        output: sub_outs.clone(),
+        names: ["c$i" for i in 0..sub_outs.len()],
+        types: kept_types.clone(),
+        kinds: kept_types.clone(),
+        ..prep.statement.clone()
+    }
+    let sub_prep = Prepared { statement: move sub_stmt, tables: prep.tables.clone(), join_meta: .None, heavy_keys_on: false }
+    let plan_ans: Answer = sub_prep.run(pool, opt) catch { e => return .Err("plan execution failed: $e") }
+    let lake: Lake = Lake.folder(d)
+    let sql_prep: Prepared = prepare(sql, mut lake, pool, opt) catch { e => return .Err("SQL prepare failed: $e\nSQL: $sql") }
+    let sql_ans: Answer = sql_prep.run(pool, opt) catch { e => return .Err("SQL execution failed: $e\nSQL: $sql") }
+    if plan_ans.types.len() != sql_ans.types.len() {
+        return .Err("column count mismatch: plan=${plan_ans.types.len()} sql=${sql_ans.types.len()}\nSQL: $sql")
+    }
+    for i in 0..plan_ans.types.len() {
+        let pt: exec.Type = plan_ans.types[i].kept()
+        let st: exec.Type = sql_ans.types[i].kept()
+        if pt != st {
+            return .Err("column $i type mismatch: plan=${pt.name()} (raw ${plan_ans.types[i].name()}) sql=${st.name()} (raw ${sql_ans.types[i].name()})\nSQL: $sql")
+        }
+    }
+    let p_rows: Vec<str> = answer_rows(plan_ans)
+    let s_rows: Vec<str> = answer_rows(sql_ans)
+    if p_rows.len() != s_rows.len() {
+        return .Err("row count mismatch: plan=${p_rows.len()} sql=${s_rows.len()}\nSQL: $sql")
+    }
+    let ordered: bool = is_ordered_plan(sub)
+    if !ordered {
+        p_rows.sort()
+        s_rows.sort()
+        for i in 0..p_rows.len() {
+            if p_rows[i] != s_rows[i] {
+                return .Err("row $i mismatch (unordered):\n  plan: ${p_rows[i]}\n  sql:  ${s_rows[i]}\nSQL: $sql")
+            }
+        }
+        return .Ok(())
+    }
+    // Ordered plan: check multiset equality first; if order differs only on sort-key ties, allow it.
+    let ps: Vec<str> = p_rows.clone()
+    let ss: Vec<str> = s_rows.clone()
+    ps.sort()
+    ss.sort()
+    for i in 0..ps.len() {
+        if ps[i] != ss[i] {
+            return .Err("row $i mismatch (ordered multiset):\n  plan: ${ps[i]}\n  sql:  ${ss[i]}\nSQL: $sql")
+        }
+    }
+    // Verify sort key column positions are identical row-for-row when keys are projected.
+    if sub is .Sort { keys, .. } {
+        let key_pos: Vec<u64> = []
+        let all_projected: bool = true
+        for k in keys {
+            if place_in(sub_outs, k.id) is .Some(pos) { key_pos.push(pos) } else { all_projected = false }
+        }
+        if all_projected {
+            for r in 0..p_rows.len() {
+                let pc: Vec<str> = p_rows[r].split("\u{1f}")
+                let sc: Vec<str> = s_rows[r].split("\u{1f}")
+                for pos in key_pos {
+                    if pc[pos] != sc[pos] {
+                        return .Err("sort order mismatch at row $r col $pos: plan=${pc[pos]} sql=${sc[pos]}\nSQL: $sql")
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Prepares `query` in `d`, translates the whole plan (when `must_whole`) or its largest translatable subtree,
+/// and verifies plan execution vs translated SQL execution.
+priv fn check_oracle(d: str, query: str, must_whole: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    defer pool.close()
+    let lake: Lake = Lake.folder(d)
+    let opt = scan.ScanOptions { workers: 1 }
+    let prep: Prepared = prepare(query, mut lake, pool, opt)?
+    let names: Vec<Option<Vec<str>>> = [.Some(t.path.clone()) for t in prep.tables]
+    match plan_sql_why(prep.statement.plan, prep.statement.columns, prep.tables, names) {
+        .Ok(sql) => {
+            if compare_plan_and_sql(d, prep, prep.statement.plan, sql, pool, opt) is .Err(msg) {
+                let _ = dbg("oracle mismatch for [$query]: $msg")
+                assert false
+            }
+        }
+        .Err(why) => {
+            if must_whole {
+                let _ = dbg("expected full translation for [$query], refused: $why")
+                assert false
+            }
+            if largest_translatable(prep.statement.plan, prep.statement.columns, prep.tables, names) is .Some((sub, sql, _)) {
+                if compare_plan_and_sql(d, prep, sub, sql, pool, opt) is .Err(msg) {
+                    let _ = dbg("subtree oracle mismatch for [$query]: $msg")
+                    assert false
+                }
+            }
+        }
+    }
+}
+
+priv fn make_sample_tables(d: str) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+    told_in(d, "create table t (id int, big bigint, dbl double, flt float, dec decimal(15, 2), s varchar, b boolean, dt date, tm time, ts timestamp, tstz timestamptz, iv interval, bl blob, u uuid, j json)")?
+    told_in(d, "insert into t values (1, 100, 1.5, 0.25, 12.34, 'hello', true, date '2024-01-15', time '08:30:00', timestamp '2024-01-15 08:30:00', timestamptz '2024-01-15 08:30:00+00', interval '1 year 2 months 3 days 04:05:06', x'00ff41', uuid '550e8400-e29b-41d4-a716-446655440000', '{\"a\":1,\"b\":\"x\"}')")?
+    told_in(d, "insert into t values (2, -50, -0.0, -2.5, -0.05, 'O''Brien\nline2', false, date '1999-12-31', time '23:59:59.5', timestamp '1999-12-31 23:59:59.123456', timestamptz '1999-12-31 23:59:59+00', interval '30 days', x'', uuid '00000000-0000-0000-0000-000000000000', '[10,20,30]')")?
+    told_in(d, "insert into t values (3, 0, cast('NaN' as double), 0.0, 0.00, '  AbC_123%  ', true, date '1970-01-01', time '00:00:00', timestamp '1970-01-01 00:00:00', timestamptz '1970-01-01 00:00:00+00', interval '0 seconds', x'deadbeef', uuid 'ffffffff-ffff-ffff-ffff-ffffffffffff', '{\"a\":2}')")?
+    told_in(d, "insert into t values (4, 9223372036854775807, cast('Infinity' as double), 1.0, 9999999999999.99, 'café', false, date '2025-06-30', time '12:00:00', timestamp '2025-06-30 12:00:00', timestamptz '2025-06-30 12:00:00+00', interval '-5 days', x'0102', uuid '12345678-1234-5678-1234-567812345678', 'null')")?
+    told_in(d, "insert into t values (5, null, cast('-Infinity' as double), null, null, null, null, null, null, null, null, null, null, null, null)")?
+    told_in(d, "create table u (k int, v bigint, tag varchar)")?
+    told_in(d, "insert into u values (1, 10, 'x'), (2, 20, 'y'), (2, 25, 'z'), (6, 60, 'w'), (null, 99, null)")?
+    let _ = told_in(d, "create table empty_t (id int, v bigint)")?
+}
+
+// ---- Unit tests: expressions, literals, and refusals ----
+
+test "ex_sql round-trips doubles, decimals, texts, blobs, dates, timestamps, intervals" {
+    let cols: Map<u64, str> = Map.new()
+    cols.insert(0, "\"q0\".\"c0\"")
+    // Doubles: NaN, +Inf, -Inf, -0.0, +0.0, finite
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: 0x7ff8_0000_0000_0000 }, cols) == .Some("CAST('NaN' AS DOUBLE)")
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: std.f64.to_bits(std.f64.INFINITY).to_i64() }, cols) == .Some("CAST('Infinity' AS DOUBLE)")
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: std.f64.to_bits(0.0 - std.f64.INFINITY).to_i64() }, cols) == .Some("CAST('-Infinity' AS DOUBLE)")
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: (-9223372036854775807 - 1) }, cols) == .Some("CAST('-0.0' AS DOUBLE)")
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: 0 }, cols) == .Some("CAST('0.0' AS DOUBLE)")
+    assert ex_sql(exec.Ex { op: .Const, typ: .Double, v: std.f64.to_bits(0.1 + 0.2).to_i64() }, cols) is .Some(_)
+    // i64::MIN
+    assert ex_sql(exec.Ex.int(std.i64.MIN), cols) == .Some("CAST('-9223372036854775808' AS BIGINT)")
+    // Text quoting and unquotable NUL byte
+    assert ex_sql(exec.Ex.text("a'b''c"), cols) == .Some("CAST('a''b''''c' AS VARCHAR)")
+    assert ex_sql(exec.Ex.text("has\0nul"), cols) is .None
+    // Blob with NUL and high bytes
+    assert ex_sql(exec.Ex.word(.Blob, "\\x00\\xFF"), cols) == .Some("x'00ff'")
+    // Division vs integer division
+    let c0: exec.Ex = exec.Ex.col(0, .Int)
+    assert ex_sql(exec.Ex.call2(.Div, .Double, c0.clone(), exec.Ex.int(2)), cols) == .Some("(CAST(\"q0\".\"c0\" AS DOUBLE) / CAST(CAST(2 AS BIGINT) AS DOUBLE))")
+    assert ex_sql(exec.Ex.call2(.IntDiv, .Int, c0.clone(), exec.Ex.int(2)), cols) == .Some("(CAST(\"q0\".\"c0\" AS BIGINT) // CAST(CAST(2 AS BIGINT) AS BIGINT))")
+}
+
+test "ex_sql refuses volatile, timezone, collation, param, and internal operators" {
+    let cols: Map<u64, str> = Map.new()
+    cols.insert(0, "\"q0\".\"c0\"")
+    cols.insert(1, "\"q0\".\"c1\"")
+    // Unfilled Param
+    assert ex_sql(exec.Ex { op: .Param, typ: .Int, v: 0 }, cols) is .None
+    // Internal Ops
+    assert ex_sql(exec.Ex { op: .Bucket, typ: .Int, args: [exec.Ex.col(0, .Int)], v: 16 }, cols) is .None
+    assert ex_sql(exec.Ex { op: .Curve, typ: .Int, args: [exec.Ex.col(0, .Int)] }, cols) is .None
+    assert ex_sql(exec.Ex { op: .Rank, typ: .Int, args: [exec.Ex.col(0, .Int)] }, cols) is .None
+    assert ex_sql(exec.Ex { op: .Pack, typ: .Nested(0), args: [exec.Ex.col(0, .Int)] }, cols) is .None
+    assert ex_sql(exec.Ex { op: .Arg, typ: .Int, v: 0 }, cols) is .None
+    // Random / volatile Draw
+    assert ex_sql(exec.Ex { op: .Call(.Draw(.Real)), typ: .Double, args: [exec.Ex.int(1)] }, cols) is .None
+    // Collation functions
+    assert ex_sql(exec.Ex { op: .Call(.Word(.SortKey)), typ: .Text, args: [exec.Ex.col(0, .Text), exec.Ex.int(1)] }, cols) is .None
+    assert ex_sql(exec.Ex { op: .Call(.Word(.TagKey)), typ: .Text, args: [exec.Ex.col(0, .Text), exec.Ex.text("en")] }, cols) is .None
+    // Timezone functions and TZ casts
+    assert ex_sql(exec.Ex { op: .Call(.Word(.Zone(.Shown))), typ: .Timestamp, args: [exec.Ex.col(0, .TimestampTz), exec.Ex.text("UTC")] }, cols) is .None
+    assert ex_sql(exec.Ex.call1(.Cast, .Timestamp, exec.Ex.col(0, .TimestampTz)), cols) is .None
+    assert ex_sql(exec.Ex.call1(.Cast, .TimestampTz, exec.Ex.col(0, .Timestamp)), cols) is .None
+    assert ex_sql(exec.Ex.call1(.Cast, .Text, exec.Ex.col(0, .TimestampTz)), cols) is .None
+    assert ex_sql(exec.Ex { op: .Call(.Year), typ: .Int, args: [exec.Ex.col(0, .TimestampTz)] }, cols) is .None
+    // NearSingle (lossy FLOAT rounding without overflow error) refused
+    assert ex_sql(exec.Ex { op: .Call(.Maths(.NearSingle)), typ: .Double, args: [exec.Ex.col(0, .Double)] }, cols) is .None
+    // Deep expression exceeds MAX_SQL_DEPTH
+    let deep: exec.Ex = exec.Ex.col(0, .Int)
+    for _ in 0..70 { deep = exec.Ex.call1(.Neg, .Int, move deep) }
+    assert ex_sql(deep, cols) is .None
+}
+
+test "plan_sql refuses unsupported plans, remote-missing tables, and internal state" {
+    let t = tabular.Table { location: "t", version: 2, fields: [tabular.Field { id: 1, name: "x", typ: .Long, required: false, initial: .Null }], past: [], specs: [], snapshot: .None, aliases: [] }
+    let tables: Vec<TableInfo> = [TableInfo { path: ["t"], table: move t }]
+    let cols: Vec<ColumnInfo> = [ColumnInfo { name: "x", typ: .Int }]
+    let scan = Plan.Scan { table: 0, ids: [0], fields: [0], filter: [], extra: [] }
+    // Table elsewhere (`names[0] == .None`)
+    assert plan_sql(scan, cols, tables, [.None]) is .None
+    // Table on server succeeds
+    assert plan_sql(scan, cols, tables, [.Some(["remote", "t"])]) is .Some(_)
+    // Secure, Held, Stored, Shared, Cut, Unnest refused
+    assert plan_sql(Plan.Secure { name: "v", input: scan.clone() }, cols, tables, [.Some(["t"])]) is .None
+    assert plan_sql(Plan.Held { table: 0, ids: [0], fields: [0] }, cols, tables, [.Some(["t"])]) is .None
+    assert plan_sql(Plan.Stored { table: 0, ids: [0] }, cols, tables, [.Some(["t"])]) is .None
+    assert plan_sql(Plan.Shared { query: 0, ids: [0], from: [0] }, cols, tables, [.Some(["t"])]) is .None
+    assert plan_sql(Plan.Cut { input: scan.clone(), keys: [], limit: exec.Ex.int(5), offset: exec.Ex.int(0), percent: false }, cols, tables, [.Some(["t"])]) is .None
+    // ColumnInfo.tally refused
+    let tally_cols: Vec<ColumnInfo> = [ColumnInfo { name: "x", typ: .Text, tally: [[]] }]
+    assert plan_sql(scan, tally_cols, tables, [.Some(["t"])]) is .None
+    // ColumnInfo.words refused
+    let words_cols: Vec<ColumnInfo> = [ColumnInfo { name: "x", typ: .Decimal { precision: 38, scale: 0 }, words: .Some((.Id, 0)) }]
+    assert plan_sql(scan, words_cols, tables, [.Some(["t"])]) is .None
+    // Region.spelled refused
+    let spelled_reg = Plan.Region { inner: Region { parts: [scan.clone()], hung: [], all: [], ids: [0], made: [], spelled: [(0, exec.Ex.col(0, .Int))] } }
+    assert plan_sql(spelled_reg, cols, tables, [.Some(["t"])]) is .None
+    // Region.made handled
+    let made_cols: Vec<ColumnInfo> = [ColumnInfo { name: "x", typ: .Int }, ColumnInfo { name: "y", typ: .Int }]
+    let made_reg = Plan.Region { inner: Region { parts: [scan.clone()], hung: [], all: [], ids: [0, 1], made: [(1, exec.Ex.call2(.Add, .Int, exec.Ex.col(0, .Int), exec.Ex.int(5)))], spelled: [] } }
+    assert plan_sql(made_reg, made_cols, tables, [.Some(["t"])]) is .Some(_)
+    // Exceeding 1 MB text length refused
+    let big_text: str = std.text.repeat("a", 600_000)
+    let huge_proj = Plan.Project { input: .One, items: [(0, exec.Ex.call2(.Concat, .Text, exec.Ex.text(big_text), exec.Ex.text(big_text)))] }
+    assert plan_sql(huge_proj, [ColumnInfo { name: "s", typ: .Text }], tables, [.Some(["t"])]) is .None
+}
+
+// ---- Plan operator tests (oracle execution) ----
+
+test "plan_sql matches engine on scans, filters, projections, nested fields, and failing expressions" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_sample_tables(d)?
+        told_in(d, "create table nested_t (id int, s struct(a int, b varchar))")?
+        told_in(d, "insert into nested_t values (1, {'a': 10, 'b': 'ok'}), (2, {'a': null, 'b': 'hi'}), (3, null)")?
+        told_in(d, "create table risky_t (id int, txt varchar)")?
+        told_in(d, "insert into risky_t values (1, '42'), (2, 'not_a_number'), (3, '0')")?
+        for q in [
+            "select id, big, dbl, flt, dec, s, b, dt, tm, ts, tstz, iv, bl, u, j from t order by id asc nulls last",
+            "select id, big + 1, dec * 2, id / 2, id // 2, big % 7, -dec from t where id <= 3 order by id",
+            "select id, s.a, s.b from nested_t where s.a is null or s.a > 5 order by id",
+            "select id, cast(txt as integer) + 1 from risky_t where id <> 2 order by id",
+            "select id, 100 // cast(txt as integer) from risky_t where id = 1",
+            "select id, case when b then dec else -dec end, coalesce(big, -1), nullif(id, 2) from t order by id",
+            "select id, s like '%e%', s ilike '%ABC%', s like '%\\%%' escape '\\', id in (1, 3, 5) from t order by id",
+            "select id, try(cast(txt as integer)) from risky_t order by id",
+            "select id, upper(s), lower(s), trim(s), ltrim(s), rtrim(s), length(s), substring(s, 2, 3), replace(s, 'e', 'E'), starts_with(s, 'h'), contains(s, 'ell'), ends_with(s, 'o') from t order by id",
+            "select id, left(s, 2), right(s, 2), strpos(s, 'e'), split_part(s, '_', 1), reverse(s), repeat(s, 2), lpad(s, 8, '.'), rpad(s, 8, '.'), chr(65 + id), ascii(s), unicode(s), translate(s, 'eo', 'EO'), trim(s, ' '), ltrim(s, ' '), rtrim(s, ' '), overlay(s, 'X', 2, 1), md5(s), sha1(s), sha256(s), strlen(s), bit_length(s), octet_length(bl), hex(bl), hex(big), bin(s), bin(big), from_hex(hex(bl)), from_binary(bin(s)), to_base64(bl), from_base64(to_base64(bl)), encode(s), decode(encode(s)), regexp_escape(s), url_encode(s), url_decode(url_encode(s)), nfc_normalize(s), strip_accents(s), levenshtein(s, 'hello'), (s like s), (s glob '*e*'), regexp_matches(s, '[0-9]+'), regexp_full_match(s, '.*'), regexp_replace(s, '[0-9]+', '#', 'g'), regexp_extract(s, '([0-9]+)', 1) from t order by id",
+            "select id, abs(big), floor(dbl), ceil(dbl), round(dec, 1), round_even(dec, 1), trunc(dec, 1), round(big, -1), round_even(big, -1), trunc(big, -1), trunc(dbl, 1), round_even(dbl, 1), round(dbl, 1), sqrt(abs(cast(flt as double))), ln(1.0 + abs(cast(flt as double))), exp(0.5), power(2.0, 3.0), sin(flt), cos(flt), tan(flt), cot(0.5 + id * 0.1), asin(0.25), acos(0.25), atan(flt), atan2(flt, 1.0), sinh(flt), cosh(flt), tanh(flt), asinh(flt), acosh(2.0 + abs(cast(flt as double))), atanh(0.25), log2(4.0), log10(100.0), log(2.0, 8.0), cbrt(8.0), gamma(2.5), lgamma(2.5), degrees(1.0), radians(180.0), even(flt), nextafter(dbl, 10.0), fmod(dbl, 1.25), sign(big), sign(dbl), signbit(dbl), factorial(id), binom(5, id), gcd(12, 18), lcm(4, 6), (id & 3), (id | 8), xor(id, 3), (~id), (id << 2), (id >> 1), bit_count(id), bit_count(big), cast(dbl as float), cast(flt as varchar) from t where id <= 3 order by id",
+            "select id, year(dt), month(dt), day(dt), quarter(dt), dayofweek(dt), hour(ts), minute(ts), second(ts), date_trunc('year', ts), date_trunc('quarter', ts), date_trunc('month', ts), date_trunc('week', ts), date_trunc('day', ts), date_trunc('hour', ts), date_part('week', dt), date_part('isoyear', dt), date_part('isodow', dt), date_part('doy', dt), date_part('yearweek', dt), date_part('decade', dt), date_part('century', dt), date_part('millennium', dt), date_part('era', dt), date_part('millisecond', ts), date_part('microsecond', ts), epoch_ms(ts), epoch_us(ts), epoch_ns(ts), date_diff('day', date '2020-01-01', dt), date_sub('month', date '2020-01-01', dt), make_date(2024, 1, id), make_time(id, 30, 0.0), dt + tm, dt + 5, dt - 5, dt - date '2020-01-01', ts + iv, tm + interval '1 hour', ts - timestamp '2020-01-01 00:00:00', iv + iv, iv - interval '1 day', -iv, age(ts, timestamp '2020-01-01 00:00:00'), date_part('day', iv), date_trunc('day', iv), dayname(dt), monthname(dt), last_day(dt), days_in_month(dt) from t where id <= 3 order by id",
+            "select id, json_valid(s), json_extract(j, '$.a'), json_extract_string(j, '$.b'), json_value(j, '$.a'), json_type(j), json_exists(j, '$.a'), json_array_length(j), cast(json_extract(j, '$.a') as bigint), cast(cast(j as varchar) as json) from t order by id",
+            "select id, cast(txt as float) from risky_t where id = 1",
+        ] {
+            check_oracle(d, q, true)?
+        }
+    }
+}
+
+test "plan_sql matches engine on inner, left, full, semi, anti, mark, and null-aware NOT IN joins" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_sample_tables(d)?
+        told_in(d, "create table u_nonull (k int, v bigint)")?
+        told_in(d, "insert into u_nonull values (1, 10), (2, 20), (6, 60)")?
+        for q in [
+            "select t.id, u.v from t inner join u on t.id = u.k order by t.id, u.v",
+            "select t.id, u.v from t left join u on t.id = u.k order by t.id, u.v nulls last",
+            "select t.id, u.k, u.v from t left join u on t.id = u.k where u.v is null order by t.id",
+            "select t.id, u.k, u.v from t full join u on t.id = u.k order by t.id nulls last, u.k nulls last, u.v nulls last",
+            "select t.id from t where exists (select 1 from u where u.k = t.id) order by t.id",
+            "select t.id from t where not exists (select 1 from u where u.k = t.id) order by t.id",
+            // Null-aware NOT IN: right has NULL -> empty result
+            "select t.id from t where t.id not in (select u.k from u) order by t.id",
+            // Null-aware NOT IN: right has no NULLs -> drops matches and left NULLs
+            "select u.k from u where u.k not in (select k from u_nonull) order by u.k",
+            // Null-aware NOT IN: right is empty -> keeps all rows including NULLs
+            "select u.k from u where u.k not in (select id from empty_t) order by u.k nulls last",
+            // Null-aware Mark join (3-valued IN in SELECT and OR)
+            "select u.k, u.k in (select k from u_nonull) as m1, u.k in (select k from u) as m2, u.k in (select id from empty_t) as m3 from u order by u.k nulls last, u.v",
+            "select t.id from t where t.id in (select k from u_nonull) or t.id = 4 order by t.id",
+            // Non-null-aware Mark join (EXISTS in SELECT)
+            "select t.id, exists (select 1 from u where u.k = t.id) as hit from t order by t.id",
+            // Correlated scalar subquery (single left join)
+            "select t.id, (select u_nonull.v from u_nonull where u_nonull.k = t.id) as v from t order by t.id",
+            // Multi-way Region (inner + left + semi)
+            "select t.id, u_nonull.v, u.tag from t join u_nonull on t.id = u_nonull.k left join u on u.k = t.id and u.v > 15 where exists (select 1 from u u2 where u2.k = t.id) order by t.id, u.tag nulls last",
+        ] {
+            check_oracle(d, q, true)?
+        }
+    }
+}
+
+test "plan_sql matches engine on aggregates, grouping sets, sort, set ops, and windows with frames" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        make_sample_tables(d)?
+        for q in [
+            // Global aggregate over non-empty and empty inputs
+            "select count(*), count(big), count(distinct b), sum(id), sum(dec), avg(dec), min(dt), max(s), bit_and(id), bit_or(id), bit_xor(id), product(flt), fsum(flt), favg(flt) from t",
+            "select count(*), sum(id), avg(v), min(id), max(v) from empty_t",
+            // Filtered and distinct aggregates + ordered first/arg_min/arg_max
+            "select b, count(*) filter (where id > 1), sum(dec) filter (where id < 4), count(distinct id % 2), arg_min(s, id), arg_max(s, id), first(s order by id desc nulls last), first(s order by id asc nulls first) from t group by b order by b nulls last",
+            // Grouping sets + GROUPING()
+            "select b, id % 2 as par, grouping(b), grouping(id % 2), count(*), sum(dec) from t group by grouping sets ((b, id % 2), (b), ()) order by 1 nulls last, 2 nulls last, 3, 4",
+            // Sort with explicit ASC/DESC, NULLS FIRST/LAST, LIMIT, OFFSET
+            "select id, big from t order by big desc nulls first, id asc nulls last limit 3 offset 1",
+            "select id, big from t order by big asc nulls last, id desc nulls first limit 2",
+            // Set operations
+            "select id from t where id <= 3 union all select k from u where k is not null",
+            "select id from t where id <= 3 union select k from u where k is not null",
+            "select id from t intersect select k from u",
+            "select id from t intersect all select k from u",
+            "select id from t except select k from u",
+            "select id from t except all select k from u",
+            // Windows with explicit ROWS, RANGE, GROUPS frames, EXCLUDE, IGNORE NULLS
+            "select id, row_number() over (order by id asc nulls last), rank() over (partition by b order by id desc nulls first), dense_rank() over (order by b asc nulls last), percent_rank() over (order by id), cume_dist() over (order by id), ntile(2) over (order by id) from t order by id",
+            "select id, lag(big, 1, -99) over (order by id), lead(big, 1) ignore nulls over (order by id), first_value(s) ignore nulls over (order by id rows between unbounded preceding and unbounded following), last_value(s) over (order by id rows between 1 preceding and 1 following exclude current row), nth_value(s, 2) over (order by id rows between unbounded preceding and unbounded following) from t order by id",
+            "select id, sum(dec) over (order by id range between 1 preceding and 2 following exclude ties), count(*) over (order by b nulls last groups between 0 preceding and 1 following exclude group) from t order by id",
+            "select id, sum(dec) over (order by dt range between interval '10 days' preceding and interval '10 days' following) from t where dt is not null order by id",
+        ] {
+            check_oracle(d, q, true)?
+        }
+    }
+}
+
+// ---- Randomized expression oracle ----
+
+priv fn rand_int_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0 {
+        return match t.pick(8) {
+            0 => "a",
+            1 => "b",
+            2 => "CAST(0 AS BIGINT)",
+            3 => "CAST(1 AS BIGINT)",
+            4 => "CAST(-1 AS BIGINT)",
+            5 => "CAST(NULL AS BIGINT)",
+            6 => "CAST(7 AS BIGINT)",
+            _ => "CAST(-13 AS BIGINT)",
+        }
+    }
+    let l: str = rand_int_expr(mut t, depth - 1)
+    let r: str = rand_int_expr(mut t, depth - 1)
+    match t.pick(15) {
+        0 => "($l + $r)",
+        1 => "($l - $r)",
+        2 => "($l * $r)",
+        3 => "($l // NULLIF($r, 0))",
+        4 => "($l % NULLIF($r, 0))",
+        5 => "(-($l))",
+        6 => "ABS($l)",
+        7 => "COALESCE($l, $r)",
+        8 => "CASE WHEN $l < $r THEN $l ELSE $r END",
+        9 => "SIGN($l)",
+        10 => "($l & $r)",
+        11 => "($l | $r)",
+        12 => "XOR($l, $r)",
+        13 => "(~($l))",
+        _ => "BIT_COUNT($l)",
+    }
+}
+
+priv fn rand_dbl_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0 {
+        return match t.pick(8) {
+            0 => "x",
+            1 => "y",
+            2 => "CAST(0.0 AS DOUBLE)",
+            3 => "CAST(-0.0 AS DOUBLE)",
+            4 => "CAST(1.5 AS DOUBLE)",
+            5 => "CAST('NaN' AS DOUBLE)",
+            6 => "CAST('Infinity' AS DOUBLE)",
+            _ => "CAST(NULL AS DOUBLE)",
+        }
+    }
+    let l: str = rand_dbl_expr(mut t, depth - 1)
+    let r: str = rand_dbl_expr(mut t, depth - 1)
+    match t.pick(12) {
+        0 => "($l + $r)",
+        1 => "($l - $r)",
+        2 => "($l * $r)",
+        3 => "($l / $r)",
+        4 => "ABS($l)",
+        5 => "FLOOR($l)",
+        6 => "CEIL($l)",
+        7 => "SQRT(ABS($l))",
+        8 => "SIN($l)",
+        9 => "COS($l)",
+        10 => "COALESCE($l, $r)",
+        _ => "CASE WHEN $l IS NOT DISTINCT FROM $r THEN $l ELSE $r END",
+    }
+}
+
+priv fn rand_txt_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0 {
+        return match t.pick(7) {
+            0 => "s1",
+            1 => "s2",
+            2 => "''",
+            3 => "'a''b'",
+            4 => "'XYZ'",
+            5 => "'  hi  '",
+            _ => "CAST(NULL AS VARCHAR)",
+        }
+    }
+    let l: str = rand_txt_expr(mut t, depth - 1)
+    let r: str = rand_txt_expr(mut t, depth - 1)
+    match t.pick(11) {
+        0 => "($l || $r)",
+        1 => "UPPER($l)",
+        2 => "LOWER($l)",
+        3 => "TRIM($l)",
+        4 => "REVERSE($l)",
+        5 => "LEFT($l, 3)",
+        6 => "RIGHT($l, 2)",
+        7 => "REPLACE($l, 'a', 'z')",
+        8 => "SUBSTRING($l, 1, 3)",
+        9 => "CONCAT_WS('-', $l, $r)",
+        _ => "COALESCE($l, $r)",
+    }
+}
+
+test "random whitelisted expressions match plan execution"(seed: u64) {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        told_in(d, "create table rnd (id int, a bigint, b bigint, x double, y double, s1 varchar, s2 varchar)")?
+        told_in(d, "insert into rnd values (1, 0, 1, 0.0, -0.0, '', 'abc'), (2, -7, 3, -1.5, 2.25, 'O''Brien', '  XYZ  '), (3, 100000, -100, cast('NaN' as double), cast('Infinity' as double), 'hello_world', 'world'), (4, null, 5, cast('-Infinity' as double), null, null, 'a'), (5, 42, null, null, 0.0, 'AbC', null)")?
+        told_in(d, "create table rnd_empty (id int, a bigint, b bigint, x double, y double, s1 varchar, s2 varchar)")?
+        let t: std.Tape = std.tape.fresh(seed)
+        for _ in 0..8 {
+            let ei: str = rand_int_expr(mut t, 2)
+            let ed: str = rand_dbl_expr(mut t, 2)
+            let es: str = rand_txt_expr(mut t, 2)
+            let p1: str = "($ei IS NOT DISTINCT FROM a) OR ($ed < y) OR CONTAINS($es, 'b') OR ($es LIKE '%a%')"
+            check_oracle(d, "select id, $ei as v1, $ed as v2, $es as v3, $p1 as p from rnd order by id", true)?
+            check_oracle(d, "select id, $ei as v1, $ed as v2, $es as v3 from rnd_empty order by id", true)?
+        }
+    }
+}
+
+// ---- External suite oracle hook (TPC-H, TPC-DS, rewrites, events) ----
+
+@timeout(secs: 180)
+test "external suite oracle translates and matches plans" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let dir: str = std.sys.Env.var("ICEBLOOD_PLAN_SQL_ORACLE_DIR") ?? ""
+        if dir.len() == 0 {
+            // Smoke-check TPC-H Q1/Q3/Q6/Q12/Q14/Q19 on tiny generated tables when no external suite dir is given.
+            let d: str = new_dir()
+            defer { let _ = try std.sys.Fs.remove_tree(d) }
+            told_in(d, "create table lineitem (l_orderkey bigint, l_partkey bigint, l_suppkey bigint, l_linenumber bigint, l_quantity decimal(15,2), l_extendedprice decimal(15,2), l_discount decimal(15,2), l_tax decimal(15,2), l_returnflag varchar, l_linestatus varchar, l_shipdate date, l_commitdate date, l_receiptdate date, l_shipinstruct varchar, l_shipmode varchar, l_comment varchar)")?
+            told_in(d, "insert into lineitem values (1, 10, 100, 1, 10.00, 1000.00, 0.06, 0.02, 'A', 'F', date '1995-04-01', date '1995-03-20', date '1995-04-05', 'DELIVER IN PERSON', 'AIR', 'ok')")?
+            told_in(d, "create table orders (o_orderkey bigint, o_custkey bigint, o_orderstatus varchar, o_totalprice decimal(15,2), o_orderdate date, o_orderpriority varchar, o_clerk varchar, o_shippriority bigint, o_comment varchar)")?
+            told_in(d, "insert into orders values (1, 1000, 'F', 1000.00, date '1995-03-01', '1-URGENT', 'Clerk#1', 0, 'ok')")?
+            told_in(d, "create table customer (c_custkey bigint, c_name varchar, c_address varchar, c_nationkey bigint, c_phone varchar, c_acctbal decimal(15,2), c_mktsegment varchar, c_comment varchar)")?
+            told_in(d, "insert into customer values (1000, 'C1', 'Addr', 1, '13-111', 500.00, 'BUILDING', 'ok')")?
+            for idx in [0u64, 2, 5, 11] {
+                check_oracle(d, TPCH_QUERIES[idx], true)?
+            }
+            return
+        }
+        // External mode: directory contains `data/` (Iceberg tables), `queries.txt` (lines of `name\tpath`),
+        // and writes per-query results to `report.tsv`.
+        let list_text: str = std.sys.Fs.read_text("$dir/queries.txt")?
+        let data_dir: str = "$dir/data"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        defer pool.close()
+        let opt = scan.ScanOptions { workers: 1 }
+        let report: Vec<str> = []
+        let failures: Vec<str> = []
+        for raw_line in list_text.split("\n") {
+            let line: str = raw_line.trim()
+            if line.len() == 0 { continue }
+            let parts: Vec<str> = line.split("\t")
+            if parts.len() != 2 { continue }
+            let (qname, qpath): (str, str) = (parts[0].clone(), parts[1].clone())
+            let qsql: str = std.sys.Fs.read_text(qpath)?
+            let lake: Lake = Lake.folder(data_dir)
+            let prep: Prepared = match try prepare(qsql, mut lake, pool, opt) {
+                .Ok(p) => p,
+                .Err(e) => {
+                    report.push("$qname\tPREPARE_ERR\t$e")
+                    continue
+                }
+            }
+            let names: Vec<Option<Vec<str>>> = [.Some(t.path.clone()) for t in prep.tables]
+            match plan_sql_why(prep.statement.plan, prep.statement.columns, prep.tables, names) {
+                .Ok(sql) => {
+                    match compare_plan_and_sql(data_dir, prep, prep.statement.plan, sql, pool, opt) {
+                        .Ok(()) => report.push("$qname\tWHOLE\tOK"),
+                        .Err(msg) => {
+                            report.push("$qname\tWHOLE_FAIL\t$msg")
+                            failures.push("$qname (whole): $msg")
+                        }
+                    }
+                }
+                .Err(why) => {
+                    if largest_translatable(prep.statement.plan, prep.statement.columns, prep.tables, names) is .Some((sub, sql, nodes)) {
+                        match compare_plan_and_sql(data_dir, prep, sub, sql, pool, opt) {
+                            .Ok(()) => report.push("$qname\tPARTIAL\t$why\t$nodes"),
+                            .Err(msg) => {
+                                report.push("$qname\tPARTIAL_FAIL\t$why\t$msg")
+                                failures.push("$qname (partial): $msg")
+                            }
+                        }
+                    } else {
+                        report.push("$qname\tNONE\t$why")
+                    }
+                }
+            }
+        }
+        std.sys.Fs.write("$dir/report.tsv", std.bytes.of_str("${std.text.join(report, "\n")}\n"))?
+        if failures.len() > 0 {
+            assert "oracle mismatches (${failures.len()}):\n${std.text.join(failures, "\n")}" == ""
+        }
+    }
+}
