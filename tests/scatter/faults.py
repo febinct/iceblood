@@ -6,7 +6,7 @@ Each node reads the warehouse through an s3sim of its own, so that one node's st
 and never hangs. Slow storage and storage that fails now and then are retried to the answer; a node that stops fails the
 queries it was in, and one that comes back is used again; a commit while fragments run goes through and leaves their answer
 as it was. Faults that come in the middle of a query wait for a fragment to read, not for a time, and the test checks the
-query was still running. That fragments read the snapshot planned, whatever commits come first, is `run.py`'s to check.
+query was still running. A commit after planning and before the nodes begin, while they are frozen, stays unseen.
 
 Usage: python3 tests/scatter/faults.py /path/to/iceblood /path/to/s3sim
 """
@@ -72,6 +72,11 @@ class Node:
                                      env=store_env(self.store), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         PROCS.append(self.proc)
         wait_http(f'http://127.0.0.1:{self.port}/v1/server')
+
+    def signal(self, sig):
+        p = self.proc
+        assert p is not None
+        os.killpg(p.pid, sig)
 
     def kill(self):
         # The front and its engines, as a machine that goes away.
@@ -198,6 +203,29 @@ def main():
     check('a commit while fragments run: the answer of the snapshot before it', code == 0 and rows == before, err or f'{rows!r} != {before!r}')
     after = cli(coord_store, q)[1]
     check('after the commit, its rows are in', cli(coord_store, q, init)[1] == after and after != before, after)
+
+    # A commit after the coordinator planned and before any node began: the nodes are frozen while the coordinator plans
+    # and sends them their fragments, the commit goes in, and then they go on. Unpinned, they would read the commit. It
+    # deletes from files the fragments read: rows it added would be in other files, which fragments don't name.
+    before = after
+    urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{coord_store}/_sim/reset', method='POST'), timeout=5).read()
+    for n in nodes: n.signal(signal.SIGSTOP)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault('r', cli(coord_store, q, init)))
+    t.start()
+    def planned():
+        log = urllib.request.urlopen(f'http://127.0.0.1:{coord_store}/_sim/log', timeout=5).read().decode()
+        return '/snap-' in log
+    while t.is_alive() and not planned(): time.sleep(0.02)
+    time.sleep(1.0)
+    check('frozen nodes: the query waits for them', t.is_alive(), out.get('r'))
+    code, _, err, _ = cli(coord_store, "DELETE FROM s.t WHERE k % 5 = 1")
+    check('a commit between planning and the nodes goes through', code == 0, err)
+    for n in nodes: n.signal(signal.SIGCONT)
+    t.join()
+    code, rows, err, _ = out['r']
+    check('a commit between planning and the nodes: the nodes read the snapshot planned', code == 0 and rows == before,
+          f'exit {code}: {rows!r} != {before!r} {err[-200:]}')
 
 
 try:
