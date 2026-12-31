@@ -11,6 +11,10 @@ priv struct Pipe {
     priv ranked: Option<exec.Foremost> = .None,
     /// One at most, in a vector as a chain of queries is lowered recursively, with a pipe in each frame.
     priv best: Vec<exec.BestGroups> = [],
+    /// Whether nothing else names the table that is its source, so that the last run of it can take the rows along.
+    priv own: bool = false,
+    /// Whether this is that run. See [[exec.Pipeline.last]].
+    priv last: bool = false,
 }
 
 priv enum Draft {
@@ -18,6 +22,7 @@ priv enum Draft {
     Table(u64)
     Scan(ScanDraft)
     Remote(exec.RemoteSource)
+    Upload(exec.UploadSource)
     /// The rows of each of `parts`, all of which have the columns `ids`.
     Union { parts: Vec<Pipe>, ids: Vec<u64> }
     /// The rows of `table` that join `notes`, in another part of the same union, matches nothing to. `alone`
@@ -147,7 +152,7 @@ priv fn finish(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool, ou
 }
 
 /// The same without a copy of `p`, whose sets of join keys can take 16 MiB each. The scan borrows those while it runs.
-priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
+priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, group_out: Option<exec.GroupOut> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if pool.stopped() { fail .Scan { error: .Cancelled } }
@@ -164,7 +169,7 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
         }
         let given: f64 = 0.0
         if splits_rows(end) { for x in whole { given += rows_given(mut r, x) } }
-        let all: Vec<exec.Pipeline> = [exec.Pipeline { source: source_of(r, x, out), steps: x.steps.clone(), finish: end.clone(), leading: x.leading.clone(), given: given.to_u64() } for x in whole]
+        let all: Vec<exec.Pipeline> = [exec.Pipeline { source: source_of(r, x, out), steps: x.steps.clone(), finish: end.clone(), leading: x.leading.clone(), given: given.to_u64(), group_out: group_out.clone() } for x in whole]
         if exec.run_branches(mut r.ctx, all, pool, r.opt, outlet)? is .Some((t, stats)) {
             r.fetched(tables_read(whole))
             let next: u64 = 0
@@ -221,13 +226,14 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
                 end.clone()
             }
         }
-        return finish(mut r, Pipe { source: .Table(t), steps: if far is .Some(_) { [] } else { p.steps.clone() } }, rest, pool, outlet)?
+        let rest_pipe = Pipe { source: .Table(t), steps: if far is .Some(_) { [] } else { p.steps.clone() } }
+        return finish_own(mut r, mut rest_pipe, rest, pool, outlet, group_out)?
     }
     if p.source is .Table(t) && end is .Collect { ids } && outlet is .None && p.leading is .None && p.ranked is .None && p.best.len() == 0 && p.steps.len() > 0 && !r.ctx.on_disk(t) && r.ctx.rows(t) == 1 {
         if eval_one_row(mut r, t, p.steps, ids, pool) is .Some(made) { return made }
     }
-    if shared_scan(mut r, p, pool)? is .Some(kept) { return run_pipe(mut r, mut kept, end, pool, outlet)? }
-    run_pipe(mut r, mut p, end, pool, outlet)?
+    if shared_scan(mut r, p, pool)? is .Some(kept) { return run_pipe(mut r, mut kept, end, pool, outlet, group_out)? }
+    run_pipe(mut r, mut p, end, pool, outlet, group_out)?
 }
 
 /// Reads a non-byte, non-nested scalar cell from row 0 of `t`, returning `.None` for byte-backed, nested, or untyped columns.
@@ -330,25 +336,25 @@ priv fn branches_of(p: Pipe) -> Vec<Pipe> {
 }
 
 /// [[finish]] for a pipeline that reads one source as it is.
-priv fn run_pipe(mut r: Runner, mut whole: Pipe, end: exec.Finish, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
+priv fn run_pipe(mut r: Runner, mut whole: Pipe, end: exec.Finish, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, group_out: Option<exec.GroupOut> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let looking: u64 = pool.trace.begin("look for indexes")
     let chosen: Option<(Pipe, u64)> = prefiltered(mut r, whole, end, pool)?
     pool.trace.end(looking)
-    if chosen is .Some((few, n)) { return run_near(mut r, mut few, end, n, pool, outlet)? }
-    run_near(mut r, mut whole, end, std.u64.MAX, pool, outlet)?
+    if chosen is .Some((few, n)) { return run_near(mut r, mut few, end, n, pool, outlet, group_out)? }
+    run_near(mut r, mut whole, end, std.u64.MAX, pool, outlet, group_out)?
 }
 
 /// Runs `p`, for which an index chooses among `n` rows if it has one.
-priv fn run_near(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
+priv fn run_near(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, group_out: Option<exec.GroupOut> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if near_data(mut r, p, end) is .Some(near) { return run_as_is(mut r, mut near, end, n, pool, outlet)? }
-    run_as_is(mut r, mut p, end, n, pool, outlet)?
+    if near_data(mut r, p, end) is .Some(near) { return run_as_is(mut r, mut near, end, n, pool, outlet, group_out)? }
+    run_as_is(mut r, mut p, end, n, pool, outlet, group_out)?
 }
 
-priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
+priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, group_out: Option<exec.GroupOut> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let from: Since = begun(r, if p.source is .Scan(d) { "scan ${r.table_name(d)}" } else { "read a table" }, pool)
@@ -360,7 +366,7 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
     let rel: Option<scan.Relation> = if p.source is .Scan(d) { .Some(relation(r, d)) } else { .None }
     if !r.begun && r.ahead.len() > 0 { hold_reads(mut r, [p.clone()], pool) }
     let sets: Vec<scan.Members> = p.source.swap_members([])
-    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 } }
+    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(mut r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None }, unread: r.unread_now.clone(), given: if end is .Aggregate { .. } || splits_rows(end) { rows_given(mut r, p).to_u64() } else { 0 }, group_out: if n == std.u64.MAX { group_out.clone() } else { .None }, last: p.last }
     let _ = whole.source.swap_members(move sets)
     pool.trace.end(choosing)
     let tried: Result<exec.Ran, exec.Error> = try exec.run(mut r.ctx, mut whole, pool, r.opt, out)
@@ -382,12 +388,14 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
             expect_scan(mut r, 0, r.table_name(d), guess)
         } else if p.source is .Remote(rem) {
             noted(mut r, "remote ${rem.server}", from, rows, [], pool)
+        } else if p.source is .Upload(up) {
+            noted(mut r, "upload ${up.name}", from, rows, [], pool)
         } else { noted(mut r, "read a table", from, rows, [], pool) }
     } else {
         let _ = drain_remote_stats(mut r)
     }
     if p.source is .Scan(d) { r.fetched([d.table]) }
-    if p.source is .Scan(d) { told(mut r, d, ran.stats, p.steps.len(), ", $rows out", pool) } else if !(p.source is .Remote(_)) { r.trace.push("table: ${p.steps.len()} steps, $rows out") }
+    if p.source is .Scan(d) { told(mut r, d, ran.stats, p.steps.len(), ", $rows out", pool) } else if !(p.source is .Remote(_) | .Upload(_)) { r.trace.push("table: ${p.steps.len()} steps, $rows out") }
     ran.table
 }
 
@@ -468,7 +476,10 @@ priv fn told(mut r: Runner, d: ScanDraft, stats: scan.ScanStats, steps: u64, mor
 pub fn Runner.table_name(r: Runner, d: ScanDraft) -> str { table_label(r, d.table) }
 
 /// A human-readable name for table `table`, with internal `\0`-marked segments stripped or masked.
-priv fn table_label(r: Runner, table: u64) -> str { clean_table_name(r.tables[table].path) }
+priv fn table_label(r: Runner, table: u64) -> str {
+    if r.tables[table].upload is .Some(ut) { return "iceblood_upload('${ut.name}')" }
+    clean_table_name(r.tables[table].path)
+}
 
 /// A human-readable name for a table path, with internal `\0`-marked segments stripped or masked.
 priv fn clean_table_name(path: Vec<str>) -> str {
@@ -491,8 +502,11 @@ priv fn splits_rows(end: exec.Finish) -> bool { if end is .Heap { by, .. } { by.
 
 /// About how many rows scan `p` gives to its end.
 priv fn rows_given(mut r: Runner, p: Pipe) -> f64 {
-    let .Scan(d) = p.source else { return 0.0 }
-    let n: f64 = scan_guess(mut r, d)
+    let n: f64 = match p.source {
+        .Scan(d) => scan_guess(mut r, d),
+        .Upload(u) => u.total_rows.to_f64(),
+        _ => return 0.0,
+    }
     for s in p.steps { if s is .Join { join } { if join.guess is .Some(g) { n = g } } }
     n
 }
@@ -521,6 +535,7 @@ priv fn source_of(r: Runner, p: Pipe, out: f64 = 0.0, move rel: Option<scan.Rela
         .Table(t) => .Table { table: t },
         .Missed { table, notes, .. } => .Missed { table: table, notes: notes },
         .Remote(rem) => .Remote(rem.clone()),
+        .Upload(up) => .Upload(up.clone()),
         .Scan(d) => {
             let ids: Vec<Option<u64>> = []
             for i in 0..d.ids.len() { ids.push(if d.spec.columns[i].output { .Some(d.ids[i]) } else { .None }) }
@@ -613,11 +628,19 @@ priv fn store_split(mut r: Runner, mut p: Pipe, ids: Vec<u64>, by: Vec<u64>, poo
 priv fn build_with(mut r: Runner, mut p: Pipe, ids: Vec<u64>, end: exec.Finish, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    // Whoever has a table made of the pipe reads that from here on.
+    p.last = p.own
     let t: u64 = finish_own(mut r, mut p, end, pool)?
     keep(mut r, p, ids, t)
     r.ctx.write_nests(t)?
     r.fresh = .Some(t)
     t
+}
+
+/// Whether nothing but its maker knows of table `t`: no shared query, no scan that may find the same rows, and no cache.
+priv fn is_unnamed(r: Runner, t: u64) -> bool {
+    r.ctx.is_alone(t) && !r.made.any(|m: Option<u64>| -> bool { m == .Some(t) }) && !r.kept.any(|k: Kept| -> bool { k.made == t }) && !r.settled.contains(t)
+        && !r.twins.any(|x: Twin| -> bool { if x.ran is .Some((_, made)) { made == t } else { false } }) && !is_build_candidate(r, t)
 }
 
 /// Whether nothing reads table `t` after the caller, who just had it from [[store_build]]. No other scan finds its rows then.
@@ -644,6 +667,7 @@ priv fn numbered_once(r: Runner, ids: Vec<u64>, keys: Vec<u64>) -> Vec<u64> {
 priv fn stored(mut r: Runner, mut p: Pipe, ids: Vec<u64>, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None, sorted_by: Option<Vec<u64>> = .None, first: Option<exec.SortKey> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    r.fresh = .None
     if at_hand(mut r, p, ids) is .Some(t) {
         if outlet is .Some(_) && r.ctx.on_disk(t) { return pour_stored(mut r, t, ids, pool, outlet)? }
         if sorted_by is .None { r.ctx.unify_texts(t) }
@@ -653,8 +677,10 @@ priv fn stored(mut r: Runner, mut p: Pipe, ids: Vec<u64>, pool: objstore.Pool, o
         // Sorting reads the strings themselves.
         .Heap { ids: ids.clone(), keys: numbered_once(r, ids, []), by: [], first: first.clone(), most: .None }
     } else { .Collect { ids: ids.clone() } }
+    p.last = p.own
     let made: u64 = finish_own(mut r, mut p, end, pool, outlet)?
     if sorted_by is .None { keep(mut r, p, ids, made) }
+    r.fresh = .Some(made)
     made
 }
 
@@ -1066,6 +1092,30 @@ priv fn one_place(p: Plan) -> Option<(Plan, Vec<(u64, exec.Ex)>)> {
 @cold
 priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.Tasks } fails { exec.Error } {
     let .Scan { table, ids, fields, filter, extra } = p else { return Pipe { source: .One, steps: [] } }
+    if r.tables[table].upload is .Some(ut) {
+        let all_ids: Vec<u64> = ids.clone()
+        let all_cols: Vec<u64> = fields.clone()
+        for (eid, ef) in extra {
+            all_ids.push(eid)
+            all_cols.push(ef)
+        }
+        for col_i in all_cols {
+            if col_i >= ut.types.len() {
+                fail wrong("internal error: upload scan column index $col_i out of bounds for ${ut.types.len()} columns")
+            }
+        }
+        let all_types: Vec<exec.Type> = [r.columns[id].typ for id in all_ids]
+        let up = exec.UploadSource {
+            name: ut.name.clone(),
+            paths: ut.paths.clone(),
+            col_indices: move all_cols,
+            ids: move all_ids,
+            types: move all_types,
+            total_rows: ut.rows,
+        }
+        let steps: Vec<exec.Step> = if filter.len() > 0 { [.Filter { all: filter.clone() }] } else { [] }
+        return Pipe { source: .Upload(move up), steps: move steps }
+    }
     if r.tables[table].pending.len() > 0 {
         fail wrong("internal error: pending table ${path_text(r.tables[table].path)} was not resolved before scan")
     }
@@ -1192,7 +1242,7 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if limit is .Some(n) && (keys.len() == 0 || line is .Some(_)) && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, keys, n, offset, pool)?) }
     // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
     let many: bool = limit is .Some(n) && keys.len() > 0 && line is .None && too_many_first(r, input, keys[0].id, std.u64.saturating_add(n, offset))
-    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Remote(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    if limit is .Some(n) && !few && !many && (keys.len() > 0 || from.source is .Scan(_) | .Remote(_) | .Upload(_)) { return table_pipe(finish_own(mut r, mut from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
     let first: Option<exec.SortKey> = if keys.len() > 0 { .Some(keys[0].clone()) } else { .None }
     // The table lacks rows that others may want, so it isn't kept for them.
     let t: u64 = if many && at_hand(mut r, from, ids) is .None {
@@ -1399,6 +1449,7 @@ priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
     // Only the reader of these groups takes pieces, none of what runs for them.
     let pieces: bool = std.mem.replace<bool>(mut r.pieces, false)
     if leading is .None && best is .None { if late_extremes(mut r, input, agg, ks, pool)? is .Some(p) { return move p } }
+    if leading is .None && best is .None && r.opt.takes(.EarlyGroups) { if grouped_each(mut r, input, agg, pool)? is .Some(p) { return move p } }
     // Whatever else runs for this grouping may use the same numbers for keys that it does read.
     let mine: Vec<u64> = take_unread(mut r, agg)
     note_unread(mut r, input, agg)
@@ -1418,12 +1469,16 @@ priv fn groups_pipe(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
             } }
             if rest.sets.len() == 0 { r.unread_now = [g.made[i] for i in 0..g.ids.len() if mine.contains(g.ids[i])] }
             r.ctx.in_pieces = pieces && sums is .None && !(g.from.source is .Union { .. })
+            g.from.last = g.from.own
             let t: u64 = finish_own(mut r, mut g.from, g.end, pool)?
             r.ctx.in_pieces = false
             r.unread_now = []
             if g.guess is .Some(n) { expect_end(mut r, n) }
             let named: u64 = called_right(mut r, g, t)
-            table_pipe(summed(mut r, sums, named, pool)?)
+            if named != t { r.ctx.forget(t) }
+            let out: Pipe = table_pipe(summed(mut r, sums, named, pool)?)
+            if out.source is .Table(made) { out.own = is_unnamed(r, made) }
+            out
         }
     }
 }
@@ -1469,6 +1524,7 @@ priv fn plan_groups(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, lea
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if counted_exactly(mut r, input, agg, pool)? is .Some(exact) { return plan_groups(mut r, input, exact, ks, leading, pool, true)? }
+    if r.opt.takes(.EarlyGroups) && !leading { if grouped_each(mut r, input, agg, pool)? is .Some(p) { return .Done(store(mut r, p, Plan.Aggregate { input: input.clone(), agg: agg.clone() }.outputs(), pool)?) } }
     if r.opt.takes(.TextIndex) { if known_totals(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
     if r.opt.takes(.Bar) { if extremes(mut r, input, agg, pool)? is .Some(t) { return .Done(t) } }
     if r.opt.takes(.Pivot) { if pivoted(mut r, input, agg) is .Some((below, rest, sums)) { return .Go { input: move below, agg: move rest, changed: true, sums: move sums } } }
@@ -1638,11 +1694,21 @@ priv fn windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.Wind
     } }
     let t: u64 = rows_to_rank(mut r, input, window_keys_over(input, ks, calls), calls, most, pool)?
     if calls.len() == 0 { return table_pipe(t) }
+    let mine: bool = read_last(mut r, t)
     if totals && !again && totals_joined(mut r, .Stored { table: t, ids: input.outputs() }, calls, pool)? is .Some(p) { return lower(mut r, p, ks, pool)? }
     if asked is .Some((id, read)) && id == calls[0].id { r.ctx.asked = .Some(read.clone()) }
-    let out: Result<Pipe, exec.Error> = try with_windows(mut r, t, calls, pool)
+    let tried: Result<Pipe, exec.Error> = try with_windows(mut r, t, calls, pool)
     r.ctx.asked = .None
-    out?
+    let out: Pipe = tried?
+    if mine { give_over(mut r, t, mut out) }
+    out
+}
+
+/// Leaves the rows of table `t` to `p`, which reads another table made of it, if whoever made both reads neither again.
+priv fn give_over(mut r: Runner, t: u64, mut p: Pipe) needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Table(made) = p.source else { return }
+    if made != t { r.ctx.forget(t) }
+    p.own = is_unnamed(r, made)
 }
 
 /// Notes which columns of the rows of `input`, if it is a window, are read: those in `all`. Rows that don't fit in memory needn't take
@@ -1705,7 +1771,11 @@ priv fn rows_to_rank(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.
                 let first: Option<exec.SortKey> = if calls.len() > 0 && calls[0].partition.len() == 0 && calls[0].order.len() > 0 { .Some(calls[0].order[0].clone()) } else { .None }
                 store(mut r, from, input.outputs(), pool, .None, .None, first)?
             }
-        } else { finish_own(mut r, mut from, .Collect { ids: input.outputs() }, pool)? }
+        } else {
+            let few: u64 = finish_own(mut r, mut from, .Collect { ids: input.outputs() }, pool)?
+            r.fresh = .Some(few)
+            few
+        }
     }
     r.ctx.lay = .None
     let t: u64 = made?
@@ -1713,6 +1783,7 @@ priv fn rows_to_rank(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.
     if calls.len() == 0 || !r.opt.takes(.Ranks) { return t }
     let begin: Since = begun(r, "keep rows that rank up to $n", pool)
     t = exec.leading_rows(mut r.ctx, t, calls[0].partition, calls[0].order, n)?
+    r.fresh = .None
     noted(mut r, "keep rows that rank up to $n", begin, r.ctx.rows(t), [], pool)
     t
 }
@@ -1770,7 +1841,7 @@ priv fn looks_back(c: exec.WindowCall) -> bool {
 /// Whether `p` (lowered from `plan`) can safely stream as the probe side of a `with_missed` join without materializing it.
 priv fn can_stream_full(p: Pipe, plan: Plan) -> bool {
     match p.source {
-        .Scan(_) | .Table(_) | .One | .Remote(_) => {}
+        .Scan(_) | .Table(_) | .One | .Remote(_) | .Upload(_) => {}
         .Union { .. } | .Missed { .. } => return false,
     }
     if draws_in(plan) { return false }

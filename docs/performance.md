@@ -292,7 +292,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
 | `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
-| `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart. A table joined by ranges, as for running totals, is grouped by what the ranges read of it. Below `count(DISTINCT x)`, `min` and `max`, tables with repeated rows enter a join with one of each. `unnest([a, b])` takes elements by number instead of making lists |
+| `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart. If a key also reads the row, as the values of an unpivot do, each element is grouped on its own, all from one scan. A table joined by ranges, as for running totals, is grouped by what the ranges read of it. Below `count(DISTINCT x)`, `min` and `max`, tables with repeated rows enter a join with one of each. `unnest([a, b])` takes elements by number instead of making lists |
 | `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
 | `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
@@ -401,4 +401,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF100](benchmarks/local-parquet.md), [TPC-H SF10](benchmarks/tpch-sf10-local.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.
+See [TPC-H SF10](benchmarks/tpch-sf10.md) and [SF100](benchmarks/tpch-sf100.md), and [TPC-DS SF10](benchmarks/tpcds-sf10.md) and [SF100](benchmarks/tpcds-sf100.md) on Iceberg tables, and [TPC-H SF100](benchmarks/local-parquet.md), [TPC-H SF10](benchmarks/tpch-sf10-local.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, for comparisons against DuckDB, ClickHouse and Quixote, and [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands.

@@ -332,6 +332,11 @@ pub struct Worker {
     priv bare_checked: bool = false,
     /// Per-worker hash-bucket counting / filtering state (Pass 1 & Pass 2).
     priv bucket: BucketState = BucketState {},
+    /// Buffered completed groups streamed straight to a group outlet during a scan.
+    priv group_buf: Option<GroupBuf> = .None,
+    priv group_plan: Option<GroupPlan> = .None,
+    /// Set once a scan's first row group shows keys are unsorted or too low-cardinality for per-RG group completion.
+    priv skip_complete: bool = false,
 }
 
 /// More groups than this no longer fit the cache.
@@ -1667,6 +1672,11 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
         w.regs[at] = move d
         return
     }
+    // Numbers that repeat are written once.
+    if call.op is .Plain(.Cast) && x.args.len() == 1 && call.args[0].typ is .Int | .Double | .Decimal { .. } | .Time && w.can_see(call, x.args) && w.eval_seen(cx, names, call, x.args, t, mut d, n) {
+        w.regs[at] = move d
+        return
+    }
     if call.op is .Plain(.Cast | .Concat | .Call(.Word(.Md5) | .Json(.Make))) && w.spelled(cx, names, call, mut d, n) {
         w.regs[at] = move d
         return
@@ -2162,7 +2172,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
     let lasting: u64 = match from {
         .Scan(c) => names[c].stable(),
         .Own(d) => w.own[d].stable(),
-        .Shared(_) if cx.progs[w.branch].few <= size => 0,
+        .Shared(_) if !cx.caches_texts(w.branch, size) => 0,
         _ => size,
     }
     size = lasting
@@ -3057,6 +3067,14 @@ priv fn Worker.run_batch(mut s: Worker, shared: Work, b: scan.Batch, names: [par
         shared.yard.store(std.mem.replace<Vec<Parcel>>(mut s.aside, []))
         s.aside_bytes = 0
     }
+}
+
+/// Begins a batch whose screen another worker ran, see [[Crew]].
+pub fn Worker.begin_screened(mut s: Worker, shared: Work, maps: Option<[std.ReadMap]>) {
+    if s.error is .Some(_) { return }
+    if !s.ready { s = Worker.new(shared.cx, s.branch) }
+    // Without anything of the screen to skip, the batch does it.
+    if shared.cx.progs[s.branch].again.len() > 0 { s.next_texts(shared.cx, maps) }
 }
 
 priv fn Worker.run_screen(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], mut sel: Vec<u64>, maps: Option<[std.ReadMap]>) {
