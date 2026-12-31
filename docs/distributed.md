@@ -191,9 +191,11 @@ so a failing run **shrinks** to the fewest faults that still fail. `pkg/objstore
 - **Admission at the front door** (FoundationDB's Ratekeeper): servers report queue depth on heartbeats, and the
   coordinator holds new fragments while a server is over its depth.
 - **A limit on everything** (TigerBeetle): named bounds with reasons. Today: `SCATTER_TOP_ROWS`, `MAX_REFUSED`,
-  `MAX_EARLY`. A silent one found: `plan_sql` refuses SQL over 1 MiB, and a slice's `filename IN (…)` grows with its files
-  (about 200 bytes each), so past about 5,000 files per server a fragment is refused and the query runs on one server
-  without saying why. Next: a named maximum that `EXPLAIN` reports, and slices written more compactly.
+  `MAX_EARLY`. A silent one found and closed: `plan_sql` refuses SQL over 1 MiB, and a slice's `filename IN (…)` grows with
+  its files (about 200 bytes each), so past about 5,000 files per server the query ran on one server without saying why.
+  Now a server's share of more than `SCATTER_NAMES_BYTES` (512 KiB of names) goes as several fragments, up to
+  `SCATTER_FRAGMENTS_MAX` (256), and every rule that keeps a plan here says why in `EXPLAIN ANALYZE`
+  (`scatter: an aggregate stays on this server: s.dim, the table to split, has 1 data file`).
 - **Assertion density** (TigerBeetle): pair assertions on the merge (a partial result's columns and rows checked when sent
   and when merged) and negative-space ones (no fragment answers twice, no answer after a cancel, an epoch never decreases).
 
@@ -201,7 +203,7 @@ so a failing run **shrinks** to the fewest faults that still fail. `pkg/objstore
 
 1. Faults on real processes in `tests/scatter`.
 2. Random queries for the differential oracle.
-3. The named limits, the 1 MiB one first, and the assertions.
+3. The named limits, the 1 MiB one first (done: fragments split, every refusal reported), and the assertions.
 4. The simulated cluster on `std.sim`: swarm faults, BUGGIFY sites, liveness phase, determinism check.
 5. Running again under a new epoch; admission from heartbeats.
 
