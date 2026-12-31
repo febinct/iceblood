@@ -1,286 +1,412 @@
 # Distributed execution: design
 
-Status: proposal. Nothing here is implemented. Tracking issue: see [Plan](#plan).
+Status: proposal, revision 2. Nothing here is implemented. Tracking issue: febinct/iceblood#9.
 
-iceblood runs a query in one process ([architecture.md](architecture.md#current-limitations): "There is no distributed execution or
-shuffle"). This document describes how one query spreads over a coordinator and N workers on different machines, Trino- and
-StarRocks-style, while keeping the single-node engine as the unit of execution on each worker.
+iceblood runs a query in one process ([architecture.md](architecture.md#current-limitations): "There is no distributed
+execution or shuffle"). This document describes how one query spreads over a coordinator and N nodes on different machines,
+Trino- and StarRocks-style, while keeping the single-node engine as the unit of execution on each node.
 
-References read for this design (commits pinned):
+Revision 2 follows an adversarial review against the code. Every rule below that exists because of a concrete failure is
+marked with the review item it closes (`C1`–`C6` critical, `M1`–`M12` major), and [Review log](#review-log) lists them.
+
+References (commits pinned):
 
 | Engine | Commit | What we take |
 |---|---|---|
-| Trino | `a6bdca3c` | Fragmenting at exchanges, partial/final aggregation and its adaptive skip, join distribution rule, split weights, task lifecycle, the V2 control plane (one stream per worker, sequenced commands, leases), Iceberg commit fragments |
-| StarRocks | `0613236` | Push exchange with windowed acks and same-node pass-through, one instance per node × DOP drivers, rendezvous placement of file splits for cache affinity, incremental split streaming, global runtime filters, AUTO streaming pre-aggregation, batch deploy |
-| iceblood | `114b4984` | Everything below the cut: scans, pipelines, spill encodings, sinks, the ledger |
+| Trino | `a6bdca3c` | Fragmenting at exchanges, partial/final aggregation and its adaptive skip, `replicateNullsAndAny`, the join distribution rule, split weights, task lifecycle, the V2 control plane (sequenced commands, inventory on reconnect, leases), Iceberg commit fragments |
+| StarRocks | `0613236` | Windowed-ack push exchange, rendezvous placement of file splits for cache affinity, global runtime filters with fixed builder counts, AUTO streaming pre-aggregation, batch deploy |
+| iceblood | `114b4984` | Everything below the cut |
+
+## Terms
+
+`--workers` already means threads per query (`pkg/server/command.blood:200`) and `exec.Worker` is a thread's state. So:
+
+- **node**: a machine running `iceblood serve --cluster node`.
+- **coordinator**: the node a query was sent to.
+- **task**: one fragment running on one node, inside one engine process, with that engine's `--workers` threads.
+- **single node**: the current behaviour, which stays the default.
 
 ## Goals and non-goals
 
 v1 goals:
 
-- Read queries over Iceberg tables on object storage run on N workers: scan, filter, project, partial→final aggregation,
-  broadcast and hash-partitioned joins, top-N, sort, limit.
-- `INSERT` and `CREATE TABLE AS` write files on the workers and commit once on the coordinator.
-- Results are identical to single-node iceblood (`--workers 1`) and to DuckDB on the existing comparison suites.
-- A query that doesn't benefit (small inputs) runs on the coordinator exactly as today.
+- Read queries over Iceberg tables on object storage run on N nodes: scan, filter, project, partial→final aggregation, the
+  join kinds in [Joins](#joins), top-N, sort, limit.
+- `INSERT` and `CREATE TABLE AS` without uniqueness checks write files on the nodes and commit once on the coordinator.
+- **Correctness target**: answers equal single-node iceblood with the same `--workers` and DuckDB on the comparison suites,
+  exactly for exact types; for `DOUBLE`/`FLOAT` aggregates within a relative error of 1e-12 (`M5`: `SumReal` is a plain
+  sum, `pkg/exec/state.blood:1134`, so any reordering changes the last bits, as changing `--workers` already does). `LIMIT`
+  without `ORDER BY` may return any valid rows. `random()` and friends draw per task.
+- A stage that doesn't qualify ([Placement](#placement)) runs on the coordinator exactly as today.
 
-Non-goals for v1: task-level retry or spooled exchanges (Trino FTE), mixed binary versions in one cluster, row-level
-`UPDATE`/`DELETE`/`MERGE` on workers, distributed window functions with a `PARTITION BY` that can't be hash-partitioned,
-elastic scaling during a query, multi-coordinator HA.
+Non-goals for v1: task retry or spooled exchanges, row-level `UPDATE`/`DELETE`/`MERGE` on nodes, inserts with uniqueness
+checks, statements inside an open transaction with pending writes, recursive CTEs, elastic scaling mid-query, more than one
+coordinator per query, nodes on different commits.
 
-## Roles
+## Process model
 
-One binary, three modes of `iceblood serve`:
+Today a query runs in an **engine subprocess** of the front process (`pkg/server/fleet.blood`, `serve --as-engine`), with
+admission (`line.blood`), memory brokering (`broker.blood`) and a host-wide cache in `/dev/shm` (`shared.blood`). The
+cluster keeps that model on every host (`M8`):
 
-| Mode | Owns |
+| Piece | Runs in |
 |---|---|
-| `--coordinator` | Client protocols (HTTP, pgwire, Flight SQL), auth, admission, catalogs, parse/bind/optimize, `read_stats` (all manifest planning), the adaptive stage loop, runtime filter merge, final merge, commits |
-| `--worker --join <coordinator>` | Executes fragments: scans, pipelines, partial and final aggregation pieces, join builds and probes, sinks. Holds no catalog session |
-| default | Single node, unchanged |
+| Client protocols, auth, admission of the query | front process of the coordinator host, as today |
+| Planning, the adaptive stage loop, merges, commit | the engine running the query on the coordinator host (the **query engine**) |
+| Cluster membership, control streams | front processes: each node's front keeps one control connection to every peer front |
+| Tasks | engines on each node, admitted by that node's `line` and memory-brokered by its `broker`, like local queries |
+| Data exchange | engine ↔ engine directly, over TLS; engines on one host use loopback (there is no in-memory pass-through across processes) |
 
-A coordinator with no workers is a single node. The coordinator also executes fragments as worker 0, as a Trino
-coordinator does with `node-scheduler.include-coordinator` (a StarRocks FE never executes).
+A task is admitted like a query of its own: if a node's line is full, the task waits, and the coordinator sees `queued` in
+the task status. This keeps one engine crash from taking the node down and reuses the per-host memory and cache machinery.
 
 ## Cluster membership and control plane
 
-Copied from Trino V2 (`execution/v2/control/`), not from Trino's classic announce + `/v1/task` long-polls:
+From Trino V2 (`execution/v2/control/`):
 
-- A worker opens **one long-lived HTTP/2 stream** to the coordinator (`POST /v1/cluster/control`, TLS, bearer secret from
-  `--cluster-secret`). The first frame is `Hello{worker_id, instance_id, build_id, cores, memory, cache_bytes}`.
-- **`build_id` must equal the coordinator's.** Fragment, spill and state encodings are private to a binary
-  ([pkg/exec/spill.blood](../pkg/exec/spill.blood) `Chunk`, `Shape` from the compiled `Prog`); requiring one build avoids
-  versioning them in v1. Mismatched workers are refused and listed in `system.nodes` as `refused`.
-- Coordinator → worker commands are per task and sequenced: `CreateTask{seq}`, `AddSplits{seq}`, `NoMoreSplits{seq}`,
-  `EndTask{seq, cancel|abort}`. Applied exactly once, in order. Worker → coordinator: `TaskStatus{applied_seq, state,
-  stats}`, `Filters{…}` (runtime filters), `Done{fragments}`.
-- **Heartbeat 1 s, lease 30 s.** A worker that hears nothing for a lease aborts every task of that coordinator. A coordinator
-  that hears nothing marks the worker gone and fails its queries. On reconnect the worker sends its inventory of tasks and
-  applied sequence numbers; the coordinator resends only what is missing (Trino V2 `Welcome`).
-- `system.nodes` lists workers with state (`active`, `draining`, `gone`, `refused`), build id, and load.
+- Fronts connect with **mutual TLS**: every node has its own certificate from a cluster CA (`--cluster-ca`,
+  `--cluster-cert`). A shared secret alone would let one compromised node impersonate the coordinator to its peers (`M7`).
+- `Hello{node_id, instance_id, epoch, commit, codec_version, arch, cores, memory, cache_bytes}`. A node is refused unless
+  `commit` and `codec_version` match the coordinator's; `arch` may differ once the [cross-architecture hash
+  test](#hashing-across-processes) passes, otherwise mixed architectures are refused.
+- Commands per task are sequenced and applied exactly once, in order: `CreateTask{seq, token}`, `AddSplits{seq}`,
+  `NoMoreSplits{seq}`, `EndTask{seq, cancel|abort}`. Nodes answer `TaskStatus{applied_seq, state, stats}`,
+  `Filters{…}`, `Done{outputs}`. `token` is signed by the coordinator and scoped to `(query, task, node, expiry)`; engines
+  accept exchange connections only with a valid token for that query (`M7`).
+- **Control traffic has its own connection**, apart from data, so heartbeats never queue behind exchange batches.
+- Heartbeat 1 s, lease 30 s. A node that hears nothing for a lease aborts every task of that coordinator; a coordinator that
+  hears nothing fails that node's queries.
+- **Epochs**: a restarted front has a new epoch. Peers fail every query that had tasks with the old epoch, then accept the new
+  one. Queries never survive a coordinator restart; nodes do.
+- `system.nodes` lists nodes with state (`active`, `draining`, `gone`, `refused`), commit, arch and load. `system.tasks`
+  lists tasks.
 
-Reuse: [pkg/server](../pkg/server) poller (`serve.blood`), `peer.blood`, [pkg/tls](../pkg/tls), and the h2 framing of
-[pkg/flight](../pkg/flight) (`h2.blood`, `hpack.blood`), which today is server-only; a client side is new.
+Reuse: `pkg/server` (`serve.blood`, `peer.blood`), `pkg/tls`, the h2 framing of `pkg/flight` (server-only today; the client
+side is new).
 
-## Where the plan is cut
+## Placement
 
-iceblood has no static physical operator tree. `lower()` ([pkg/engine/lower.blood](../pkg/engine/lower.blood)) produces
-`Pipe`/`Draft`s and the adaptive drivers in `steps.blood` / `region.blood` plan and run one stage at a time, each stage an
-`exec.Pipeline` ([pkg/exec/pipeline.blood](../pkg/exec/pipeline.blood)) whose result is a table in `exec.Context`.
+iceblood has no static physical operator tree: `lower()` produces `Pipe`/`Draft`s and the adaptive drivers in
+`pkg/engine/steps.blood` and `region.blood` run one `exec.Pipeline` at a time, each producing a table in `exec.Context` that
+later steps read directly (`r.ctx.rows` alone is called 169 times in `pkg/engine`). So distribution is decided **per stage
+inside the adaptive loop**.
 
-So distribution is decided **per stage inside the adaptive loop**, not by a post-plan pass. For each stage the coordinator
-chooses one of:
+Each stage is `Local` (as today) or `Scattered` over nodes. A stage is `Scattered` only if all of these hold, and `Local`
+otherwise:
 
-| Placement | When | Exchange after the stage |
-|---|---|---|
-| `Local` | Inputs below `distribute_min_bytes` (default 256 MB of scanned data), or a stage kind not yet distributable | none, as today |
-| `Scattered` | Scan-rooted stage over many files | depends on `Finish` (below) |
-| `Partitioned(k)` | Consumer of a hash exchange | none or gather |
+1. Its scan relation is `.Listed` after `read_stats`. `relation()` returns `.Table` in several cases
+   (`pkg/engine/stats.blood:595-608`), and then the scan would read manifests on every node (`M4`). When distributed,
+   `read_stats` is asked for `.Listed`; if it can't give one, the stage stays `Local`.
+2. It reads more than `distribute_min_bytes` (default 256 MB) after pruning.
+3. Nothing in it depends on order: no sort elimination (`Pipeline.ordered`, `pkg/exec/pipeline.blood:232`), no
+   `emit_ordered`, no `Pipeline.ranked` (`M3`).
+4. It reads no state of an open transaction: pending files (`stats.blood:281`), temporary tables, in-memory CTE tables
+   (`M10`).
+5. It needs no process-wide state from [the table below](#process-wide-state) that has no distributed form.
+6. Its operators are in the supported set ([Operators](#operators)).
 
-A **fragment** is one `exec.Pipeline` (`Source` + `Step`s + `Finish`) plus its `scan.ScanSpec` and expression trees
-(`exec.Ex`, [pkg/exec/expr.blood](../pkg/exec/expr.blood)), serialized with a new binary codec (`pkg/cluster/codec`). The
-coordinator lowers once and ships the structure; workers don't re-plan. `plan_sql` ([pkg/engine/to_sql.blood](../pkg/engine/to_sql.blood))
-stays a debugging aid: shipping SQL would make workers re-plan and lose the coordinator's runtime filters and adaptive
-choices.
+`EXPLAIN` prints the placement of each stage and, for `Local` ones, which rule kept it local.
 
-Tables a pipeline reads that were materialized by an earlier stage (`Source.Table`, `Step.Join.build`) are either
-broadcast to the workers or hash-partitioned to them; the fragment names them by exchange id.
+## Remote tables
+
+A scattered stage leaves its result on the nodes. In the coordinator's `Context` it becomes a **remote table** (`M1`):
+
+```
+Remote { exchange, rows, bytes, types, ndv: Vec<u64>, bounds: Vec<(min, max)>, null_counts, layout: Gathered | Hashed{keys, buckets} | Broadcast }
+```
+
+The engine code that needs the rows of a table (`ctx.rows`, `load`, `key_filter`, `value`, `alias`, `keep_only`) gets them
+by **gathering**: the coordinator pulls the table into a local one first. Gathering is only allowed below
+`gather_max_bytes` (default 256 MB); a step that would gather more forces its producer stage `Local` instead. Steps that only
+need sizes and statistics (join ordering in `Region`, the distribution rule) read the `Remote` summary and don't gather.
+
+## Fragments
+
+A fragment is one `exec.Pipeline` plus everything in `Context` it refers to, renumbered into a fragment-local `Context`
+(`M1`):
+
+- tables (`Source.Table`, `Step.Join.build`) as exchange inputs;
+- scalar subquery values (`Op.Param`), `bucket_filters` (`InBuckets`), nested type shapes (`Type.Nested`), dictionaries and
+  string tables it reads;
+- the `scan.ScanSpec`, `exec.Ex` trees, and the [splits](#splits).
+
+The coordinator ships the structure; each node **compiles it itself** (`compile_as(mut cx: Context, …)`,
+`pkg/exec/program.blood:2973`), against its own `Context`, worker count and data: compiled programs depend on local data (join
+build codes, `find_held`) and are never shipped. The codec (`pkg/cluster/codec`) is versioned by `codec_version` and has
+round-trip property tests for every `Source`, `Step` and `Finish` variant it supports. `plan_sql` (`pkg/engine/to_sql.blood`)
+stays a debugging aid.
 
 ## Splits
 
-A split is a set of whole data files with their deletes, the granularity at which iceblood already holds file lists after
-`read_stats` ([pkg/engine/stats.blood](../pkg/engine/stats.blood) `relation()`):
+Rewritten after `C1`. Delete files are separate `tabular.Entry`s matched to data files at scan time (equality deletes by
+`key_reaches`, `pkg/scan/table.blood:1343`: `e.seq < d.seq`, partition and bounds; position deletes and deletion vectors in
+`dead.blood`), and `_rowid` offsets come from `starts_of` over all data files (`table.blood:1160`). So the coordinator
+resolves both before placing anything:
 
 ```
-Split { table, snapshot, files: Vec<tabular.Entry>, first_file: u64, weight: u64 }
+TableHeader { table, snapshot, schema, specs, name_mapping, sort_order }   // once per table per task
+Split       { files: Vec<SplitFile>, weight: u64 }
+SplitFile   { data: tabular.Entry, file_no: u64, row_start: u64, deletes: Vec<u32> }  // indexes into the task's delete list
 ```
 
-- `tabular.Entry` ([pkg/tabular/files.blood](../pkg/tabular/files.blood)) carries url, partition, rows, size, bounds,
-  sequence number, equality ids and deletion-vector offsets, so deletes travel with the file.
-- **File numbers stay global** (`first_file`): `place_of(file, row)` ([pkg/scan/spec.blood](../pkg/scan/spec.blood))
-  feeds late materialization and joins by place.
-- Row-group splits of one large file are v2 (`ScanSpec.only: Vec<FileRows>` exists). Intra-worker splitting at row-group and
-  page boundaries (`cuts_of_few`, units in `sched.blood`) stays as is: a split is the morsel *source* of a worker.
-- **Weight** = bytes to read after pruning (Trino `SplitWeight`). A worker holds at most `max_pending_split_weight` (default
-  16 standard splits per core) queued; the coordinator adds more as `TaskStatus` reports progress (credit-based, Trino V2).
-- **Placement** (StarRocks `HDFSBackendSelector`): rendezvous hash of the file url over active workers, top 3 candidates;
-  take the first whose assigned bytes are below 1.1 × the mean, else the least loaded. Stable placement makes the block and
-  page caches ([pkg/objstore](../pkg/objstore), [pkg/pages](../pkg/pages)) hit across queries.
-- **Streaming**: splits go out as manifests are decoded (StarRocks incremental scan ranges), so workers start before
-  planning ends. `NoMoreSplits` closes a scan.
-
-Vended credentials are per table and per catalog ([storage.md](storage.md)). The coordinator forwards the storage
-credentials of each table with the fragment, scoped to its locations and expiring with the query; workers never hold catalog
-credentials.
+- **The coordinator builds the delete index** once per scan: for each data file, the position-delete files and deletion
+  vectors that name it and the equality-delete files that reach it. The task receives the delete `Entry`s it needs once and
+  each `SplitFile` references them.
+- `file_no` and `row_start` are assigned after `read_stats` over the full file list, before placement (`M3`). Splits are
+  therefore not streamed while manifests decode in v1; `read_stats` decodes them before the region loop anyway (`M4`).
+  Distributed manifest planning (StarRocks `plan_mode`) is future work.
+- **Equality deletes**: a node reads every equality-delete file that reaches one of its data files, and caches it per
+  process. Placement groups data files that share equality-delete files onto the same node where it can (below), and the
+  split weight includes the delete bytes, so a table with many equality deletes doesn't multiply its delete reads by N.
+  `CALL system.convert_equality_deletes` remains the fix for tables that need it.
+- **Weight** = bytes to read after pruning, including deletes (Trino `SplitWeight`). A task holds at most
+  `max_pending_split_weight` (16 standard splits per core) queued; the coordinator adds more as `TaskStatus` reports
+  progress.
+- **Placement** (StarRocks `HDFSBackendSelector`): rendezvous hash of the data file's url over active nodes, top 3
+  candidates, first below 1.1 × the mean assigned bytes, else the least loaded. Data files that share equality-delete files
+  are placed by the url of their first delete file instead.
+- Within a task, row-group and page splitting (`cuts_of_few`, units in `pkg/scan/sched.blood`) is unchanged.
 
 ## Exchanges
 
 ### Transport
 
-Push-based, from StarRocks (`exchange_sink_operator.cpp`, `sink_buffer.cpp`), not Trino's pull with tokens:
+Push, with windowed acks (StarRocks `sink_buffer.cpp`): a producer sends `Batch{exchange, bucket, seq, eos, payload}`
+with at most 4 unacknowledged batches per destination.
 
-- Producer sends `Batch{exchange, partition, seq, eos, payload}` over a per-destination h2 stream. At most
-  `exchange_in_flight` (default 4) unacknowledged batches per destination; the receiver acks by `seq`. Out-of-order acks are
-  tracked as a high-water mark plus a set.
-- **Backpressure**: a receiver whose buffer exceeds `exchange_buffer_bytes` (default 32 MB, Trino's
-  `exchange.max-buffer-size`) delays its acks; a producer whose sink buffer is full blocks the pipeline (the worker parks,
-  as on spill pressure).
-- **Same node**: when producer and consumer are the same process (coordinator as worker 0, or a partition owned locally),
-  batches pass in memory without encoding (StarRocks pass-through).
-- Compression: LZ4 per batch when it saves at least a third, the rule `packed_texts.blood` already uses for spill text.
+**Receivers never delay acks** (`C5`). A consumer stage starts only after its producers finish, and aggregation owners merge
+only after every piece is in (`read_saved`, `MergeJob`, `pkg/exec/apart.blood`), so ack-based backpressure across a stage
+boundary would park producers forever. A receiver stores incoming batches as `Held` chunks in memory and lets its governor
+(`pkg/objstore/govern.blood`) move them to spill files under pressure, the way a local spill does; it fails the query only
+when memory and spill space are both exhausted. Producers block only on their own in-flight window.
 
-### Payload encoding
+Batches are LZ4-compressed when that saves at least a third (the `packed_texts.blood` rule).
 
-Reuse the spill encodings instead of Arrow: `Chunk`/`Seg` in [pkg/exec/spill.blood](../pkg/exec/spill.blood) are narrow
-column runs with strings embedded, and `Held` keeps the same bytes in memory. Two changes make a chunk self-contained:
+### Self-describing payload
 
-1. Inline every text that `Chunk.texts` points into `Held.names` (process-local lists).
-2. Replace `Chunk.path` (a local spill file) with the bytes.
+Spill chunks (`Chunk`/`Seg`, `pkg/exec/spill.blood`) are the starting point, but several of their fields are process-local
+(`M2`, review minor notes): `Chunk.path`, `Added.path` and `Saved.path` name local files, `Chunk.held` and `Chunk.texts`
+point into this process's `Held` lists, and `Saved.shape` indexes the producing worker's `w.shapes` (`spill.blood:1611`,
+`worker.blood:216`). The exchange encoding therefore is:
 
-String ids are per worker dictionaries ([pkg/parquet/strings.blood](../pkg/parquet/strings.blood)); a receiver re-interns
-texts into its own `StrTable`s, as `unite` does when worker states merge. Arrow IPC stays the client-facing format only;
-there is no Arrow → `exec.Context` ingest path and the result encoding is lossy for internal types.
+- a header with the column types, the state kinds and the `Shape` itself, not an index into one;
+- every text column as bytes: dictionary ids, `Names.Scan`/`Names.Slot` numbers (`spill.blood:459-465`, `text.blood`),
+  per-text numbers from `Pipeline.unread` and the 128-bit `words` encoding are resolved before encoding; the receiver
+  re-interns them into its own `StrTable`s;
+- no paths, no pointers.
 
-### Hash partitioning
+### Hashing across processes
 
-`key_hashes` ([pkg/exec/spill.blood](../pkg/exec/spill.blood)) hashes string bytes with `parquet.hash_string` and `mix`
-(`groups.blood`), not dictionary ids, so it is process-independent. A cross-architecture test (x86-64 AVX2 vs arm64) must
-prove the SIMD and scalar paths agree before mixed-architecture clusters are allowed.
+`key_hashes` (`spill.blood:590`) hashes dictionary strings by bytes (`parquet.hash_string`), normalizes `-0.0`, and mixes the
+high word of wide values, so it is process-independent **once every key is bytes or a number** (above). Exchanges then use:
 
-The 64 hash pieces of aggregation spill (`GROUP_PIECES`, `spill.blood:749`) are the partitioning unit: piece `p` is owned by
-worker `owner[p]`, a table the coordinator fixes per query (round-robin over active workers, so up to 64 partitioned
-consumers). Join partitioning uses the same piece function on the join keys (`Cut.Hash`).
+- **512 virtual buckets** chosen by a hash level of their own (`NETWORK_LEVEL`), distinct from the bits that local pieces use
+  (`hashed_piece`, level 0), so an owner's local spill still spreads over its 64 pieces (`M11`);
+- an `owner[bucket]` table fixed per query, round-robin over the nodes of the stage, so up to 512 consumers and better
+  balance than 64 pieces;
+- the grouping-set number as part of the key for `GROUPING SETS`, `ROLLUP`, `CUBE` (pieces are numbered `set × 64 + k`,
+  `spill.blood:856-862`) (`M6`).
+
+Before mixed architectures are allowed, a test hashes the same keys with the SIMD and scalar paths on x86-64 and arm64 and
+compares.
 
 ## Operators
 
 ### Aggregation
 
-Two phases, Trino `PushPartialAggregationThroughExchange` / StarRocks local+global:
+Two phases (Trino `PushPartialAggregationThroughExchange`, StarRocks local+global):
 
-1. Scattered stage: each worker aggregates its splits into its private `Part`s ([pkg/exec/worker.blood](../pkg/exec/worker.blood),
-   [pkg/exec/state.blood](../pkg/exec/state.blood)), then cuts them into the 64 pieces, the encoding `Worker.save_part`
-   (`spill.blood:1513`) already writes.
-2. Piece `p` goes to `owner[p]`, which merges it with the existing piece merge (`read_saved` + `MergeJob{piece, share}`,
-   [pkg/exec/apart.blood](../pkg/exec/apart.blood)) and finishes it.
-3. Final rows are gathered to the coordinator, or feed the next stage partitioned by the grouping keys.
+1. Each task aggregates its splits into its `Part`s (`pkg/exec/worker.blood`, `state.blood`) and sends the groups of
+   bucket `b` to `owner[b]` in the payload above.
+2. Owners merge with the existing piece merge and finish.
+3. With fewer than `gather_max_groups` (default 32,768, merge.blood's `SPLIT_GROUPS`: "not worth splitting among workers")
+   expected groups, there is no hash exchange: every task sends its whole `Part` to the coordinator.
 
-With fewer than `gather_max_groups` (default 32,768, the threshold below which `merge.blood` merges on the calling thread)
-expected groups, step 2 is skipped and every worker sends its whole `Part` to the coordinator.
+**Adaptive partial aggregation**: a task whose partial table reduces rows by less than 20 % after 1.5 × its partial memory
+passes input rows through as one-row states and re-probes periodically (Trino `PartialAggregationController`: ratio 0.8;
+StarRocks AUTO).
 
-**Adaptive partial aggregation**: a worker whose partial table reduces rows by less than 20 % after 1.5 × its partial memory
-switches to pass-through, sending input rows as one-row states (Trino `PartialAggregationController`: ratio 0.8; StarRocks
-`AUTO` mode re-probes periodically).
+**Distinct aggregates** (`M6`). `DistinctSets` (`pkg/exec/distinct.blood`) is process-wide and also serves `sum(DISTINCT)`
+and `avg(DISTINCT)`. When distributed:
 
-`count(DISTINCT x)` is rewritten to a pre-aggregation on `(keys, x)` followed by `count` (Trino `PRE_AGGREGATE`), since
-`DistinctSets` is a process-shared table.
+- one distinct argument (any distinct aggregates over it, plus non-distinct ones): pre-aggregate on `(keys, arg)` computing
+  the non-distinct aggregates as partial states, exchange by `keys`, then aggregate again (Trino `PRE_AGGREGATE`);
+- several distinct arguments: the stage stays `Local` in v1 (Trino's `MarkDistinct` per argument is future work).
 
 ### Joins
 
-Distribution rule (Trino `DetermineJoinDistributionType`, size-based branch only):
+Rewritten after `C2`, `C3`, `C4` and `M12`. The distribution of a join depends on its kind (`pkg/exec/pipeline.blood:13-60`):
 
-1. Build side ≤ `broadcast_max_bytes` (default 100 MB) and the join isn't `RIGHT`/`FULL` → **broadcast**: the build table
-   is materialized once, sent as chunks to every worker running the probe, and each worker builds its own index
-   ([pkg/exec/build.blood](../pkg/exec/build.blood)).
-2. Else, if the probe side is small, swap sides and broadcast.
-3. Else **partitioned**: both sides hash-partitioned by the join keys into the 64 pieces; worker `owner[p]` builds and probes
-   piece `p`. Swap so the build is at least 8 × smaller.
+| Join | Broadcast build | Partitioned | Notes |
+|---|---|---|---|
+| `Inner`, `Left` (probe outer), `Semi`, `Anti`, `Mark` with `JoinNulls.Distinct` or `.Equal` | ✅ | ✅ | outputs probe rows only |
+| any join with `JoinNulls.In` (`IN`/`NOT IN`/mark) | ✅ | ✅ with **replicate nulls and any**: build rows with a NULL key, and one arbitrary build row, go to every bucket (Trino `PartitioningScheme.replicateNullsAndAny`) | otherwise owners without the NULL return rows for `NOT IN` (`C2`) |
+| `Right`, `Full`, `BuildSemi`, `BuildAnti`, `BuildMark`, joins with `notes` or feeding `Source.Missed` | ❌ never | ✅ | they output build rows; broadcast emits them once per node (`C3`) |
+| no equality keys: cross joins (`keys` empty), ASOF, inequality-only, OR-forks | ✅ if the build side ≤ `broadcast_max_bytes` and the join is in the first row | ❌ | otherwise `Local` (`M12`) |
 
-`Region` (unordered inner joins) keeps choosing join order on the coordinator from real sizes; each join it schedules is
-placed by the rule above.
+Rule (Trino `DetermineJoinDistributionType`, size-based branch):
 
-**Runtime filters**: workers send the min/max, a small IN-list (≤ 1,024 values) and a Bloom filter of their build keys to the
-coordinator, which merges them once all builders reported and pushes the merged filter to probe-side tasks
-(`ScanSpec.members`, `sieves`, `ranges`) and to the split source, which drops files whose bounds miss. The scan waits at most
-`runtime_filter_wait` (default 200 ms, StarRocks waits 20 ms per probe, Trino's Iceberg connector 1 s) before starting
-without it. Caps: 64 MB per filter (StarRocks `global_runtime_filter_build_max_size`).
+1. Build ≤ `broadcast_max_bytes` (100 MB) and broadcast is allowed for the kind → broadcast.
+2. Else swap sides if the swapped kind allows broadcast and the probe side is that small → broadcast. Swapping never
+   produces a `Build*` kind.
+3. Else partitioned if the kind allows it, swapping so the build is at least 8 × smaller; else `Local`.
+
+Probe rows with a NULL key in a probe-outer join never match; they are spread round-robin instead of hashed, so they don't
+pile onto one owner.
+
+**Runtime filters**: each build task sends min/max, an IN-list (≤ 1,024 values) and a Bloom filter whose size and seed the
+coordinator fixed in `CreateTask`, so they merge by OR. The coordinator merges once all builders of the join reported and
+pushes the merged filter to probe tasks (`ScanSpec.members`, `sieves`, `ranges`) and to the split source, which drops files
+whose bounds miss. A probe scan may start without an *advisory* filter after `runtime_filter_wait` (200 ms). Caps: 64 MB per
+filter.
+
+**Eliminated joins** (`C4`). `drop_if_done` (`pkg/engine/region.blood:789`) drops an input "when a scan that is still to come
+will apply its keys exactly". When that scan is scattered, the filter it applies is **mandatory and exact**: an exact key set
+(no Bloom), merged from every builder, and the scan's tasks wait for it without a timeout. If the exact set exceeds
+`exact_filter_max_bytes` (16 MB) the join is not dropped.
 
 ### Sort, top-N, limit
 
-- Top-N and `LIMIT`: each worker keeps its `Finish.Top`/`Heap`; the coordinator merges. The shared top-N bar
-  (`sched.blood` dynamic threshold) is published by the coordinator as workers report their n-th value, so remote scans
-  prune too.
-- Full sort: workers sort their runs; the coordinator samples keys, fixes range cuts (`Cut.Range`,
-  [pkg/exec/sort_runs.blood](../pkg/exec/sort_runs.blood)), workers send ranges to owners, owners merge, the coordinator
-  concatenates in range order.
+- Top-N: tasks keep `Finish.Top`/`Heap`; the coordinator merges. The top-N bar (`pkg/scan/sched.blood`, `outlook.blood`) is
+  published by the coordinator as tasks report their n-th value.
+- Full sort: tasks sort runs; the coordinator samples keys and fixes range cuts (`Cut.Range`, `pkg/exec/spill.blood:538`).
+  Cuts compare by `sort_word` (`spill.blood:557`), an 8-byte word after a `TextStart` and saturating for wide decimals, so
+  the coordinator fixes one `TextStart` and the collation for all tasks and sorts within a range by the full key.
+- `LIMIT` without `ORDER BY`: the coordinator ends the stage's tasks once it holds enough rows.
+- Results reach the client through the query engine. It spills results it can't send yet (`pkg/results/pour.blood`), so a
+  slow client never holds tasks open.
 
 ### Windows
 
-v1 distributes windows with a `PARTITION BY` as a hash exchange on the partition keys followed by the existing window
-operator on each owner. Windows without `PARTITION BY` run on the coordinator.
+Windows with a `PARTITION BY` run after a hash exchange on the partition keys, with the existing window operator per owner.
+Without `PARTITION BY` they are `Local`.
 
 ### Writes
 
-`INSERT`/`CTAS` (Trino `TableWriterOperator` → `TableFinishOperator`): each worker runs `FileSink`s
-([pkg/engine/sink.blood](../pkg/engine/sink.blood), `sinks.blood` already assigns partitions to tasks) and returns its
-`Vec<iceberg.FileRecord>` ([pkg/iceberg/record.blood](../pkg/iceberg/record.blood)) in `Done`. The coordinator builds one
-`ledger.Work` and commits through `commit_work` ([pkg/ledger/snapshot.blood](../pkg/ledger/snapshot.blood)), which already
-rebases on conflicts. A failed query deletes the files its workers reported; files of a worker that vanished are left for
-`remove_orphan_files`.
+Rewritten after `C6` and `M9`.
 
-Row-level `UPDATE`/`DELETE`/`MERGE` need global row positions and stay on the coordinator in v1.
+- `INSERT`/`CTAS` into a partitioned table first **hash-exchange rows by the partition key**, so each partition has one
+  writer and `sinks.blood`'s guarantee ("no more files than with one task") holds. Sorted tables sort within the owner.
+  Unpartitioned tables write one file stream per task.
+- Inserts with uniqueness checks or `INSERT OR IGNORE` (`AcceptKeys`, `pipeline.blood:249`) stay `Local`.
+- Tasks return their `Vec<iceberg.FileRecord>` in `Done`; the coordinator builds one `ledger.Work` and commits through
+  `commit_work` (`pkg/ledger/snapshot.blood`), which rebases on conflicts.
+- Every snapshot a distributed write commits carries `iceblood.query-id` in its summary.
+- **Failure before the commit is sent**: the coordinator deletes the files its tasks reported.
+- **`LedgerError.Unsure`** (`snapshot.blood:127`: "Its files may be part of the table now"): nothing is deleted and nothing is
+  retried. The statement fails with "commit outcome unknown" and the query id; `remove_orphan_files` cleans up later if the
+  commit didn't land.
+- **Retry** of a write only happens with the query id as an idempotency token: before committing again, the coordinator looks
+  for a snapshot after its basis whose summary has that query id, and if one exists, reports success instead.
+- Files of a node that vanished before reporting are left to `remove_orphan_files`.
 
-## Process-wide state that must become global or be disabled
+## Process-wide state
 
-From the code, these are shared in one process today and need a distributed form or must be turned off when a stage is
-distributed:
+These are shared within one process today. When a stage is scattered they get a distributed form or the stage stays
+`Local`:
 
-| State | Where | v1 |
+| State | Where | When scattered |
 |---|---|---|
-| Top-N bar | `pkg/scan/sched.blood`, `outlook.blood` | coordinator publishes the bar |
-| `DistinctSets` for `count(DISTINCT)` | `pkg/exec/distinct.blood` | pre-aggregation rewrite |
-| `Leading` / `BestGroups` | `pkg/exec` | off when distributed |
+| Top-N bar | `pkg/scan/sched.blood`, `outlook.blood` | published by the coordinator |
+| `DistinctSets` | `pkg/exec/distinct.blood` | pre-aggregation rewrite, or `Local` |
+| `Leading` / `BestGroups` | `pkg/exec` | off |
 | `Members` built from complete inputs | `pkg/scan/spec.blood` | built from merged runtime filters |
+| Session join cache (`Lake.join_cache`) | `pkg/engine/join_cache.blood` | used by the query engine only; tasks build their own |
+| `Pipeline.ranked`, `Pipeline.ordered` | `pkg/exec/pipeline.blood` | stage stays `Local` |
+| Equality-delete sets | `pkg/scan` | per process, bounded by placement |
+| `random()` seed | `pkg/exec/expr.blood:223` (`Draw`) | reseeded per task from `(query seed, task)` |
 | Speculative execution on cached metadata | `pkg/objstore/vouched.blood` | the coordinator confirms the snapshot before releasing results, as today |
-| Page, block and key caches | `pkg/pages`, `pkg/objstore` | per worker; placement keeps them warm |
+| Page, block and key caches | `pkg/pages`, `pkg/objstore` | per host; placement keeps them warm |
 
-## Failures, memory, security
+## Credentials
 
-- Any task failure, lost worker or exceeded lease fails the query (Trino pipelined mode). Errors that StarRocks retries
-  (`REMOTE_FILE_NOT_FOUND`-like: a file vanished after a concurrent commit, a transport error before any result row was
-  sent) retry the whole query once on a fresh snapshot.
-- Memory: each worker keeps its governor ([pkg/objstore/govern.blood](../pkg/objstore/govern.blood)) and spills as today.
-  The coordinator enforces `query_max_memory` as the sum of worker reports and kills the largest query when the cluster is
-  over (simplified Trino `ClusterMemoryManager`).
-- Workers accept connections only from the coordinator and each other, over TLS with the cluster secret. Storage
-  credentials arrive per fragment and are dropped when the task ends.
+Rewritten after `M7`. Workers never receive catalog tokens.
+
+| Credential | How a task gets it |
+|---|---|
+| Vended credentials from a REST catalog (`s3.*`, already short-lived and table-scoped) | forwarded with the task, dropped at task end; refreshes go through the coordinator over the control connection (`objstore/lease.blood`) |
+| Remote signing (`objstore/signer.blood`) | the task asks the coordinator to sign request batches over the control connection; the coordinator holds the catalog token |
+| User `TYPE s3` secrets, environment and profile credentials | the coordinator creates an STS session scoped to the table's locations where it can; forwarding long-lived keys requires `cluster_forward_static_keys = true` |
+| GCS / Azure | bearer tokens and SAS forwarded with the task; never to an endpoint the catalog alone named (as [storage.md](storage.md) requires today) |
+
+Table rights (`--auth-config`) are enforced on the coordinator before planning; tasks only ever see files of tables the
+caller may read.
+
+## Failures and memory
+
+- Any task failure, lost node or expired lease fails the query (Trino pipelined mode).
+- A read-only query is retried once, on a fresh snapshot, when a file vanished after a concurrent commit or a transport error
+  happened before any row reached the client (StarRocks `ExecuteExceptionHandler`). Writes retry only as
+  [above](#writes).
+- Memory: each node's broker and governor keep their roles. The coordinator enforces `query_max_memory` as the sum of task
+  reports and kills the largest query when the cluster is over (simplified Trino `ClusterMemoryManager`).
+
+## Skew
+
+- Aggregation: partial aggregation bounds a hot key to one row per task before the exchange.
+- Joins: owners report bucket sizes; `EXPLAIN ANALYZE` shows max/median per stage. A build bucket larger than 8 × the median
+  is reported in v1; splitting hot keys (StarRocks `HYBRID_HASH_PARTITIONED`) is future work.
+- Single large files get row-group splits in M6.
 
 ## Observability
 
-`EXPLAIN ANALYZE` prints each stage with its placement, per-worker rows, bytes, time and skew (max/median). `system.tasks`
-lists running tasks. Traces ([tracing.md](tracing.md)) propagate the query span to workers.
+`EXPLAIN` shows each stage's placement and why; `EXPLAIN ANALYZE` adds per-node rows, bytes, time, skew, gathered bytes,
+runtime filter effects and cache hit rate. `system.nodes`, `system.tasks`. Traces carry the query span to tasks.
 
 ## Testing
 
-- **Equivalence**: N worker processes on one host against [apps/s3sim](../apps/s3sim), with `distribute_min_bytes=0` so
-  every stage distributes, compared with `--workers 1` and with DuckDB: adapt `tests/sql-compare/suite_ab.py` (two binaries) and run
-  `tests/sql-compare`, TPC-H and TPC-DS at SF1/SF10, ClickBench.
-- **Placement fuzzing**: random worker counts (1–8), random `owner[]` tables, random split sizes; answers must not change.
-- **Faults**: kill a worker mid-scan, mid-exchange and mid-commit; drop and delay control frames; the query must fail cleanly
-  or retry, and no snapshot must reference unreported files.
-- **Interop**: tables written by distributed `INSERT` read back in Trino, Spark, PyIceberg and the DuckDB iceberg extension,
-  on the Iceberg REST fixture with SeaweedFS.
-- **Cross-architecture hashing**: one x86-64 and one arm64 worker; partitioned aggregation and joins must match.
+- **Equivalence**: N nodes on one host (separate fronts, ports and cache dirs) against `apps/s3sim`, with
+  `distribute_min_bytes = 0`, compared with single node at the same `--workers` and with DuckDB, using
+  `tests/sql-compare/suite_ab.py` and `tests/sql-compare`; floats compared within 1e-12 relative.
+- **Targeted correctness**: `NOT IN` with NULLs on either side; every join kind × broadcast/partitioned; tables with
+  position deletes, deletion vectors and equality deletes spread over nodes; `_rowid` and late materialization; grouping
+  sets; distinct aggregates; eliminated joins with filters arriving late.
+- **Placement fuzzing**: 1–8 nodes, random `owner[]`, random split sizes; answers must not change.
+- **Faults**: kill a node mid-scan, mid-exchange, during commit and after commit before the reply; delay and drop control
+  frames; the query fails or retries, no snapshot references unreported files, and no write is applied twice.
+- **Interop**: distributed `INSERT` tables read back equal in Trino, Spark, PyIceberg and the DuckDB iceberg extension on the
+  Iceberg REST fixture with SeaweedFS.
+- **Cross-architecture hashing** before mixed clusters are allowed.
 
 ## Plan
 
-Milestones, each shippable and tested on its own:
-
 | # | Milestone | Done when |
 |---|---|---|
-| M0 | Cluster foundations: modes, control stream, membership, `system.nodes`, build-id check | 4 workers join, heartbeat, survive a coordinator restart, are refused on build mismatch |
-| M1 | Distributed scan + gather: split codec, fragment codec (Scan, Filter, Compute, Finish.Collect/Aggregate), push exchange, coordinator merge | `SELECT count(*), sum(x) … WHERE …` and TPC-H Q1/Q6 equal single-node on 4 workers |
-| M2 | Partitioned aggregation: 64-piece exchange to owners, adaptive partial aggregation, `count(DISTINCT)` rewrite | ClickBench and TPC-H aggregations equal; high-cardinality `GROUP BY` scales with workers |
-| M3 | Joins: broadcast and partitioned, global runtime filters, split pruning by filters | all 22 TPC-H queries equal at SF10 |
+| M0 | Cluster foundations: `--cluster` modes, mTLS, control connections, epochs, `system.nodes`, commit/codec check | 4 nodes join and heartbeat; a killed node is `gone` within the lease; a restarted coordinator gets a new epoch and nodes rejoin; a node on another commit is refused |
+| M1 | Scattered scans with gather: placement rules, `.Listed` planning, splits with deletes and row starts, fragment codec, remote tables, self-describing exchange, task admission on nodes | scans, filters, projections, `_rowid`, tables with all three delete kinds, and TPC-H Q1/Q6 equal single node on 4 nodes |
+| M2 | Partitioned aggregation: 512 buckets, owner merge, adaptive partial aggregation, grouping sets, distinct-aggregate rewrite | ClickBench and TPC-H aggregations equal; high-cardinality `GROUP BY` scales with nodes |
+| M3 | Joins: kind table, replicate nulls and any, broadcast and partitioned, runtime filters, exact filters for eliminated joins | 22 TPC-H queries equal at SF10; the targeted join tests pass |
 | M4 | Top-N, sort, limit, windows with `PARTITION BY` | TPC-DS equal at SF10 |
-| M5 | Distributed `INSERT`/`CTAS` with one commit, failure cleanup | written tables read back equal in Trino, Spark, PyIceberg, DuckDB |
-| M6 | Scheduling quality: rendezvous placement, split weights and credits, incremental split streaming | cache hit rate and skew reported in `EXPLAIN ANALYZE`; warm reruns hit cache on the same workers |
-| M7 | Operations: query retry, cluster memory limits, TLS and secrets between nodes, `system.tasks`, traces, Kubernetes example | fault suite passes |
+| M5 | Writes: partition exchange before sinks, one commit, query-id idempotency, `Unsure` handling, cleanup | interop reads equal; fault tests show no duplicate or corrupt commits |
+| M6 | Scheduling: rendezvous placement with delete grouping, split weights and credits, row-group splits, skew reports | warm reruns hit cache on the same nodes; skew reported |
+| M7 | Operations: query retry, cluster memory limit, credential proxying and STS sessions, traces, Kubernetes example | fault suite passes |
 
 ## Open questions
 
-- h2 client: extend `pkg/flight`'s server-side h2 to a client, or use HTTP/1.1 from `pkg/client` with one connection per
-  stream? The control plane needs full duplex, so h2.
-- Does the `Prog`/`Shape` layout stay identical for the same `Pipeline` across machines with different core counts
-  (register widths, worker counts in shapes)? If not, chunk encodings need an explicit schema header.
-- Coordinator CPU: should the coordinator stop executing fragments above some cluster size (StarRocks never does)?
-- Upstream: is the maintainer interested in this direction? The design keeps distribution behind `--coordinator` so the
-  single-node path is unchanged.
+- h2 client: extend `pkg/flight`'s server-side h2, or HTTP/1.1 from `pkg/client` for data and h2 only for control?
+- Should the query engine stop running tasks itself above some cluster size, so planning and merges keep a core?
+- How much of `Region`'s adaptive ordering survives when sizes come from `Remote` summaries instead of materialized tables?
+- Upstream interest: the design keeps everything behind `--cluster` so the single-node path is unchanged.
+
+## Review log
+
+| Item | Finding | Resolved in |
+|---|---|---|
+| C1 | Delete files and `_rowid` offsets lost when files are split | [Splits](#splits) |
+| C2 | `NOT IN` with NULL build keys under partitioning | [Joins](#joins) |
+| C3 | Broadcast of build-output joins duplicates rows | [Joins](#joins) |
+| C4 | Eliminated joins with a skippable filter | [Joins](#joins) |
+| C5 | Ack-delay backpressure deadlocks across stage boundaries | [Transport](#transport) |
+| C6 | Cleanup and retry on `LedgerError.Unsure` | [Writes](#writes) |
+| M1 | The adaptive loop reads tables in its own `Context`; fragments reference `Context` by number | [Remote tables](#remote-tables), [Fragments](#fragments) |
+| M2 | Raw dictionary ids hashed for `Names.Scan`/`Slot` | [Self-describing payload](#self-describing-payload) |
+| M3 | Order-dependent scans and file numbering | [Placement](#placement), [Splits](#splits) |
+| M4 | `relation()` often returns `.Table` | [Placement](#placement) |
+| M5 | Float sums and `random()` | [Goals](#goals-and-non-goals), [Process-wide state](#process-wide-state) |
+| M6 | Distinct aggregates and grouping sets | [Aggregation](#aggregation), [Hashing](#hashing-across-processes) |
+| M7 | Credentials and the shared secret | [Credentials](#credentials), [Control plane](#cluster-membership-and-control-plane) |
+| M8 | Engine subprocess model | [Process model](#process-model) |
+| M9 | N× files, lost sort order, uniqueness checks | [Writes](#writes) |
+| M10 | Transactions with pending state | [Placement](#placement) |
+| M11 | 64-piece cap, local spill reusing the network bits, NULL skew | [Hashing](#hashing-across-processes), [Joins](#joins) |
+| M12 | Joins without equality keys | [Joins](#joins) |
