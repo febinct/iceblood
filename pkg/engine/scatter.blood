@@ -53,7 +53,10 @@ priv fn scattered(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>
     if p is .Aggregate { .. } {
         match scatter_aggregate(mut r, p, servers, paths) { .Ok(q) => { return q }, .Err(why) => { kept_here(mut r, "an aggregate", why) } }
     }
-    if p is .Sort { limit: .Some(_), .. } {
+    if p is .Sort { limit: .Some(_), .. } && groups_under(p) is .Some(_) {
+        // The first groups of an order by their keys: each server sends its own first ones only.
+        match scatter_first_groups(mut r, p, servers, paths) { .Ok(q) => { return q }, .Err(why) => { kept_here(mut r, "a top-N of groups", why) } }
+    } else if p is .Sort { limit: .Some(_), .. } {
         match scatter_top(mut r, p, servers, paths) { .Ok(q) => { return q }, .Err(why) => { kept_here(mut r, "a top-N", why) } }
     }
     // What can't be scattered as a whole may have parts that can: each of them makes its own rows exactly.
@@ -70,8 +73,55 @@ priv fn kept_here(mut r: Runner, what: str, why: str) {
     if !r.notes.contains(line) { r.notes.push(move line) }
 }
 
-/// The final aggregate over the union of each server's partial one, if `p` is an aggregate whose input can be split.
-priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Result<Plan, str> {
+/// The first groups of `p`, a top-N over an aggregate ordered by all of its keys and nothing else, from each server's first
+/// `limit + offset` groups of its slice. Groups don't tie in such an order, and a group among the first of all is among the
+/// first of every server that has rows of it: a server's group that comes after a group of one of its own parts comes after
+/// it in the end too. So every server that has a part of a group sends it, and its aggregates come out whole. An order by an
+/// aggregate, or by some of the keys only, wouldn't do: parts are ordered by what they hold, not by what all hold.
+priv fn scatter_first_groups(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Result<Plan, str> {
+    let .Sort { input, keys, limit: .Some(limit), offset } = p else { return .Err("not a top-N") }
+    let .Some((grouped, named)) = groups_under(p) else { return .Err("not over an aggregate") }
+    let .Aggregate { agg, .. } = grouped else { return .Err("not over an aggregate") }
+    if limit + offset > SCATTER_TOP_ROWS { return .Err("LIMIT and OFFSET of ${limit + offset} rows, over the $SCATTER_TOP_ROWS each server may send") }
+    if agg.keys.len() == 0 { return .Err("a top-N of one group") }
+    // The order by the aggregate's own columns, through the names a projection between gave them.
+    let order: Vec<exec.SortKey> = []
+    for k in keys {
+        let .Some(at) = named.find_index(|x: (u64, u64)| -> bool { x.0 == k.id }) else { return .Err("an order by what the groups don't give") }
+        order.push(exec.SortKey { id: named[at].1, descending: k.descending, nulls_first: k.nulls_first })
+    }
+    let by: Vec<u64> = [k.id for k in order]
+    for k in order { if !agg.keys.any(|g: (u64, exec.Ex)| -> bool { g.0 == k.id }) { return .Err("an order by more than the keys of its groups") } }
+    for (id, _) in agg.keys { if !by.contains(id) { return .Err("an order by some of the keys of its groups only") } }
+    let merged: Plan = match scatter_aggregate(mut r, grouped, servers, paths, .Some((move order, limit + offset))) { .Ok(q) => q, .Err(why) => { return .Err(why) } }
+    // What was between the order and the aggregate, over the merged groups: its columns are the aggregate's, as they were.
+    let under: Plan = match input { .Project { items, .. } => Plan.Project { input: move merged, items: items.clone() }, _ => move merged }
+    .Ok(Plan.Sort { input: move under, keys: keys.clone(), limit: .Some(limit), offset: offset })
+}
+
+/// The aggregate right under top-N `p`, or under a projection that only names its columns again, and for each column that
+/// `p`'s input gives, the aggregate's column it is.
+priv fn groups_under(p: Plan) -> Option<(Plan, Vec<(u64, u64)>)> {
+    let .Sort { input, .. } = p else { return .None }
+    match input {
+        .Aggregate { .. } => .Some((input.clone(), [(id, id) for id in input.outputs()])),
+        .Project { input: inner, items } => {
+            if !(inner is .Aggregate { .. }) { return .None }
+            let named: Vec<(u64, u64)> = []
+            for (id, e) in items {
+                if e.op != .Col { return .None }
+                named.push((id, e.v.to_u64()))
+            }
+            .Some((inner.clone(), move named))
+        }
+        _ => .None,
+    }
+}
+
+/// The final aggregate over the union of each server's partial one, if `p` is an aggregate whose input can be split. With
+/// `first`, an order by the aggregate's keys and a number of rows, each server sends only that many of its first groups, as
+/// [[scatter_first_groups]] says.
+priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>, first: Option<(Vec<exec.SortKey>, u64)> = .None) -> Result<Plan, str> {
     let .Aggregate { input, agg: asked } = p else { return .Err("not an aggregate") }
     if asked.sets.len() > 0 || asked.grouping.len() > 0 { return .Err("grouping sets") }
     for a in asked.aggs {
@@ -92,7 +142,21 @@ priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<
     for (id, e) in agg.keys { keys.push((new_id(mut r, r.columns[id].typ), e.clone())) }
     let aggs: Vec<exec.Agg> = []
     for a in agg.aggs { aggs.push(exec.Agg { id: new_id(mut r, r.columns[a.id].typ), kind: a.kind, arg: a.arg.clone() }) }
+    let key_ids: Vec<u64> = [id for (id, _) in keys]
     let part: Plan = Plan.Aggregate { input: input.clone(), agg: AggInfo { keys: move keys, aggs: move aggs } }
+    let part: Plan = match first {
+        .None => move part,
+        .Some((order, rows)) => {
+            // The order by the part's own keys: the i-th key of the aggregate is the i-th of the part.
+            let mine: Vec<exec.SortKey> = []
+            for k in order {
+                let .Some(i) = agg.keys.find_index(|g: (u64, exec.Ex)| -> bool { g.0 == k.id }) else { return .Err("an order by more than the keys of its groups") }
+                mine.push(exec.SortKey { id: key_ids[i], descending: k.descending, nulls_first: k.nulls_first })
+            }
+            assert mine.len() == order.len()
+            Plan.Sort { input: move part, keys: move mine, limit: .Some(rows), offset: 0 }
+        }
+    }
     let (all, ids) = match scatter_union(mut r, input, part, servers, paths) { .Ok(x) => x, .Err(why) => { return .Err(why) } }
     assert ids.len() == agg.keys.len() + agg.aggs.len()
     // The final aggregate gives the columns the first one gave: counts add up, sums too, and the least and the most stay so.

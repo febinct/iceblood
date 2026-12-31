@@ -110,6 +110,11 @@ class Gen:
         group = f" GROUP BY {', '.join(keys)}" if keys else ''
         having = f" HAVING {having_on} > {r.randrange(3000)}" if keys and r.random() < 0.25 else ''
         order = f" ORDER BY {', '.join(str(i + 1) for i in range(len(keys) + len(aggs)))}" if keys else ''
+        if keys and r.random() < 0.35:
+            # The first groups of an order by all the keys, in any order and direction: groups don't tie in it.
+            by = r.sample(range(len(keys)), len(keys))
+            order = " ORDER BY " + ', '.join(f"{i + 1}{r.choice(['', ' DESC'])}{r.choice(['', ' NULLS FIRST', ' NULLS LAST'])}" for i in by)
+            order += f" LIMIT {r.choice([1, 2, 5, 40])}" + (f" OFFSET {r.choice([1, 3])}" if r.random() < 0.3 else '')
         return f"SELECT {sel} FROM {src}{where}{group}{having}{order}"
 
     def aggregate(self):

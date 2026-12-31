@@ -72,6 +72,13 @@ QUERIES = [
     "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys)",
     "SELECT count(*) FROM s.t WHERE g NOT IN (SELECT g FROM s.keys WHERE g IS NOT NULL)",
     "SELECT d.label, k.g, count(*) FROM s.t t JOIN s.dim d ON t.h = d.h JOIN s.keys k ON t.g = k.g GROUP BY 1, 2 ORDER BY 1, 2",
+    # The first groups of an order by all their keys: each node sends only its first groups. See FIRST_GROUPS.
+    "SELECT k % 1000 AS b, count(*), sum(v), avg(x) FROM s.t GROUP BY b ORDER BY b LIMIT 7",
+    "SELECT g, h, count(*), min(d) FROM s.t GROUP BY g, h ORDER BY h DESC, g LIMIT 5 OFFSET 2",
+    "SELECT d.label, t.h, count(*) FROM s.t t LEFT JOIN s.dim d ON t.h = d.h GROUP BY d.label, t.h ORDER BY d.label NULLS FIRST, t.h LIMIT 2",
+    # Orders that a server's groups don't settle: by an aggregate, or by some of the keys. The groups are all sent.
+    "SELECT k % 1000 AS b, count(*), sum(v) FROM s.t GROUP BY b ORDER BY sum(v) DESC, b LIMIT 4",
+    "SELECT g, h, count(*) FROM s.t GROUP BY g, h ORDER BY g, count(*) DESC, h LIMIT 3",
     # Top-N: each node's first rows of its slice, in order again. Orders without ties, so that one answer is right.
     "SELECT g, v FROM s.t ORDER BY v DESC, k LIMIT 5",
     "SELECT k, g FROM s.t ORDER BY k LIMIT 10 OFFSET 7",
@@ -79,6 +86,12 @@ QUERIES = [
     "SELECT t.k, d.label FROM s.t t JOIN s.dim d ON t.h = d.h WHERE d.w > 15 ORDER BY t.v, t.k LIMIT 8",
     "SELECT k FROM s.t WHERE g = 'a' ORDER BY k DESC LIMIT 9500",
 ]
+# Queries of QUERIES whose fragments each send their first groups only, with a LIMIT of that many.
+FIRST_GROUPS = {
+    "SELECT k % 1000 AS b, count(*), sum(v), avg(x) FROM s.t GROUP BY b ORDER BY b LIMIT 7": 7,
+    "SELECT g, h, count(*), min(d) FROM s.t GROUP BY g, h ORDER BY h DESC, g LIMIT 5 OFFSET 2": 7,
+    "SELECT d.label, t.h, count(*) FROM s.t t LEFT JOIN s.dim d ON t.h = d.h GROUP BY d.label, t.h ORDER BY d.label NULLS FIRST, t.h LIMIT 2": 2,
+}
 # Queries of QUERIES whose filters rule out files of s.t by their bounds, with those filters: their fragments must name every
 # file that holds a row the filter wants, and fewer than all.
 PRUNED = {
@@ -153,6 +166,11 @@ def main():
         frags = re.findall(r'REMOTE (n\d): (.*)', plan)
         named = [f for _, sql in frags for f in re.findall(r"'([^']*\.parquet)'", sql)]
         check(f'scattered over the three nodes: {q}', sorted(n for n, _ in frags) == ['n1', 'n2', 'n3'], plan[-800:] or err)
+        limited = [re.search(r'LIMIT (\d+)\s*$', sql) for _, sql in frags]
+        if q in FIRST_GROUPS:
+            check(f'each node sends its first {FIRST_GROUPS[q]} groups: {q}', all(m and int(m.group(1)) == FIRST_GROUPS[q] for m in limited), [sql[-120:] for _, sql in frags])
+        elif 'GROUP BY' in q and 'LIMIT' in q:
+            check(f'each node sends all its groups: {q}', not any(limited), [sql[-120:] for _, sql in frags])
         if q in PRUNED:
             holding = {l for l in cli(wh, f"SELECT DISTINCT filename FROM s.t WHERE {PRUNED[q]}")[1].splitlines() if l.endswith('.parquet')}
             every = {l for l in cli(wh, "SELECT DISTINCT filename FROM s.t")[1].splitlines() if l.endswith('.parquet')}
