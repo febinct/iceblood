@@ -2,8 +2,8 @@
 /// lays out: each server aggregates a slice of the table's data files at the statement's snapshot, and this one merges what
 /// they send. `SET scatter_servers = 'n1,n2'` names the servers, each attached with `ATTACH '…' AS n1 (TYPE iceblood)`.
 ///
-/// Only an aggregate right over a scan is scattered, and only of `count`, `sum`, `min` and `max`, which partial results add up
-/// to exactly. The servers read the table by the same name, so they have to open the same table: the same `--folder`, or the
+/// Only an aggregate right over a scan is scattered, and only of `count`, `sum`, `min`, `max` and `avg`, which partial results
+/// make up exactly: an average as its sum and count, as [[means_apart]] splits it, divided once they are merged. The servers read the table by the same name, so they have to open the same table: the same `--folder`, or the
 /// same catalog attached under the same name. Each fragment pins the snapshot that this statement planned, with
 /// `AT (VERSION => …)`, and names its files with `filename IN (…)`, so the servers read disjoint parts of one snapshot
 /// whatever was committed since, and apply each file's deletes themselves.
@@ -34,35 +34,44 @@ priv fn scatter_servers(l: Lake) -> Vec<str> {
 }
 
 /// `p` with every aggregate over a scan that can be scattered over `servers` scattered, and the rest as it was.
-priv fn scattered(mut r: Runner, p: Plan, servers: Vec<str>) -> Plan {
+priv fn scattered(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Plan {
     if servers.len() == 0 { return p.clone() }
     if p is .Aggregate { .. } {
-        if scatter_aggregate(mut r, p, servers) is .Some(q) { return q }
+        if scatter_aggregate(mut r, p, servers, paths) is .Some(q) { return q }
         return p.clone()
     }
     let kids: Vec<Plan> = p.inputs()
     if kids.len() == 0 { return p.clone() }
     let next: Vec<Plan> = []
-    for k in kids { next.push(scattered(mut r, k, servers)) }
+    for k in kids { next.push(scattered(mut r, k, servers, paths)) }
     p.over(move next)
 }
 
 /// The final aggregate over the union of each server's partial one, if `p` is an aggregate whose scan can be split.
-priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>) -> Option<Plan> {
-    let .Aggregate { input, agg } = p else { return .None }
+priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>, paths: Vec<Vec<str>>) -> Option<Plan> {
+    let .Aggregate { input, agg: asked } = p else { return .None }
     let .Scan { table, .. } = input else { return .None }
-    if agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
-    for a in agg.aggs {
+    if asked.sets.len() > 0 || asked.grouping.len() > 0 { return .None }
+    for a in asked.aggs {
         if a.distinct || a.filter.len() > 0 { return .None }
-        if !(a.kind is .Count | .Sum | .Min | .Max) { return .None }
+        // These drop groups by what one worker holds, which is right only for whole groups: never for a server's part.
+        if a.keep is .Some(_) || a.rival is .Some(_) || a.among is .Some(_) { return .None }
+        if !(a.kind is .Count | .Sum | .Min | .Max | .Avg) { return .None }
         // As for early aggregation: a sum of wide decimals could overflow where the whole one doesn't.
-        for e in a.arg { if a.kind == .Sum && e.typ is .Decimal { precision, .. } { if precision > 18 { return .None } } }
+        for e in a.arg { if a.kind is .Sum | .Avg && e.typ is .Decimal { precision, .. } { if precision > 18 { return .None } } }
     }
+    let (agg, sums): (AggInfo, Option<Sums>) = if asked.aggs.any(|a: exec.Agg| -> bool { a.kind == .Avg }) {
+        let (apart, s) = means_apart(mut r, asked)?
+        (move apart, .Some(move s))
+    } else { (asked.clone(), .None) }
     let files: Vec<str> = slice_files(r, table)?
     let snapshot: i64 = r.tables[table].table.snapshot?.id
     let n: u64 = std.num.min(servers.len(), files.len())
     if n < 2 { return .None }
-    let names: Vec<Option<Vec<str>>> = [if i == table { .Some(r.tables[i].path.clone()) } else { .None } for i in 0..r.tables.len()]
+    // The servers have none of this session's `USE`, so the table goes by its whole name.
+    if table >= paths.len() || paths[table].len() == 0 { return .None }
+    let named: Vec<str> = paths[table].clone()
+    let names: Vec<Option<Vec<str>>> = [if i == table { .Some(named.clone()) } else { .None } for i in 0..r.tables.len()]
     // Each server's partial aggregate, with columns of its own.
     let parts: Vec<Plan> = []
     for k in 0..n {
@@ -97,7 +106,16 @@ priv fn scatter_aggregate(mut r: Runner, p: Plan, servers: Vec<str>) -> Option<P
         let at: u64 = ids[agg.keys.len() + j]
         aggs.push(exec.Agg { id: a.id, kind: if a.kind == .Count { .Sum } else { a.kind }, arg: [exec.Ex.col(at, r.columns[at].typ)] })
     }
-    .Some(Plan.Aggregate { input: move all, agg: AggInfo { keys: move keys, aggs: move aggs } })
+    let merged: Plan = Plan.Aggregate { input: move all, agg: AggInfo { keys: move keys, aggs: move aggs } }
+    let .Some(s) = sums else { return .Some(move merged) }
+    // The averages of the merged sums and counts, and the other columns as they were, in the order the aggregate gave them.
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in s.ids {
+        let made: Option<exec.Ex> = .None
+        for (avg, e) in s.items { if avg == id { made = .Some(e.clone()) } }
+        items.push((id, made ?? exec.Ex.col(id, r.columns[id].typ)))
+    }
+    .Some(Plan.Project { input: move merged, items: move items })
 }
 
 /// The data files of local Iceberg table `table` at its snapshot, sorted, if all of them are known.

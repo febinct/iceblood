@@ -2,7 +2,7 @@
 """Aggregates scattered over running `iceblood serve` nodes (`SET scatter_servers`), against the same queries on one node.
 
 Three nodes and a coordinator open one folder warehouse. A table of many files, with deletes and an update, is aggregated in
-many shapes, each three times so that the nodes reuse what they cached, and every answer must equal the single-node one. Plans
+many shapes, each three times so that the nodes reuse what they cached, averages too, and every answer must equal the single-node one. Plans
 are checked to have scattered, each file to go to one node, a commit after planning to stay unseen, shapes that can't be
 scattered to run as before, and a name that isn't attached to be an error.
 
@@ -56,11 +56,17 @@ QUERIES = [
     "SELECT count(*), min(w), max(w) FROM s.t WHERE d >= DATE '2026-03-01'",
     "SELECT g, h, count(*), sum(x) FROM s.t GROUP BY g, h ORDER BY g, h",
     "SELECT count(*) AS n FROM s.t WHERE v BETWEEN 100 AND 200 HAVING count(*) > 0",
+    # Averages, as a sum and a count on each node.
+    "SELECT g, avg(v) FROM s.t GROUP BY g ORDER BY g",
+    "SELECT avg(x), avg(v * 2), count(*) FROM s.t",
+    "SELECT g, h, sum(x), avg(x), avg(v), count(*), min(d) FROM s.t WHERE d <= DATE '2026-04-01' GROUP BY g, h ORDER BY g, h",
+    "SELECT g, avg(v) AS a FROM s.t GROUP BY g HAVING avg(v) > 490 ORDER BY g",
+    "SELECT avg(x) FROM s.t WHERE g = 'none'",
 ]
 # Not scattered: no exact partial result, or no aggregate right over the scan. They must still be right.
 LOCAL = [
-    "SELECT g, avg(v) FROM s.t GROUP BY g ORDER BY g",
     "SELECT count(DISTINCT g) FROM s.t",
+    "SELECT avg(DISTINCT v) FROM s.t",
     "SELECT a.g, count(*) FROM s.t a JOIN s.t b ON a.k = b.k GROUP BY a.g ORDER BY a.g",
     "SELECT g, v FROM s.t ORDER BY v DESC, k LIMIT 5",
 ]
@@ -105,6 +111,13 @@ def main():
     for q in LOCAL:
         _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
         check(f'not scattered: {q}', 'REMOTE n' not in plan, plan[-400:])
+
+    # Names the query leaves unqualified after USE: the nodes have no USE of this session, so fragments name tables in full.
+    for q in ["USE s; SELECT g, count(*), avg(v) FROM t GROUP BY g ORDER BY g", "USE s; SELECT count(*), sum(x) FROM t WHERE h = 1"]:
+        _, want, _ = cli(wh, q)
+        code, got, err = cli(wh, q, init)
+        _, plan, _ = cli(wh, q.replace('USE s; ', 'USE s; EXPLAIN ANALYZE '), init)
+        check(f'after USE, a table named alone is scattered and right: {q}', code == 0 and got == want and 'REMOTE n1' in plan and '"s"."t"' in plan, err or f'{got!r} != {want!r}')
 
     # A name that isn't attached is an error, not a quiet run on one node.
     bad = os.path.join(tmp, 'bad.sql')
