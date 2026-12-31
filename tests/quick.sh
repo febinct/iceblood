@@ -123,6 +123,7 @@ sql-compare/outer_ctes.py 1 200
 sql-compare/nested_recursion.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/alike_joins.py 1 100
+sql-compare/empty_unions.py 1 200
 sql-compare/passed_bounds.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
