@@ -27,6 +27,7 @@ ap.add_argument('--latency-us', type=int, default=15000, help="the store's first
 ap.add_argument('--mbps', type=int, default=90, help='megabytes a second of each connection to the store')
 ap.add_argument('--link-mbps', type=int, default=600, help="megabytes a second of all of one server's connections")
 ap.add_argument('--only', default='', help='the queries to run, by name')
+ap.add_argument('--nodes-trust', action='store_true', help="nodes keep what they cached without asking the store again: what a pinned snapshot would allow")
 ap.add_argument('--explain', action='store_true', help="print the coordinator's EXPLAIN ANALYZE of each query, warm")
 A = ap.parse_args()
 BIN, S3SIM = os.path.abspath(A.binary), os.path.abspath(A.s3sim)
@@ -149,7 +150,11 @@ def main():
     if not os.path.exists(os.path.join(root, 'made')):
         make_data(root, Store(root, limited=False))
     stores = {name: Store(root, limited=True) for name in ['solo', 'coord', 'n1', 'n2', 'n3']}
-    nodes = [Server(stores[n]) for n in ['n1', 'n2', 'n3']]
+    trust = None
+    if A.nodes_trust:
+        trust = os.path.join(data, 'node.sql')
+        with open(trust, 'w') as f: f.write("SET validate_external_file_cache = 'NO_VALIDATION';\n")
+    nodes = [Server(stores[n], trust) for n in ['n1', 'n2', 'n3']]
     for n in nodes: n.start()
     init = os.path.join(data, 'coordinator.sql')
     with open(init, 'w') as f:
