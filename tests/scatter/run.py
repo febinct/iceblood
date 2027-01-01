@@ -230,6 +230,17 @@ def main():
     cli(wh, "INSERT INTO s.t SELECT i, 'z', 0, 1, 1.0, DATE '2026-01-01', 'z' FROM range(36000, 36500) r(i)")
     code, got, err = cli(wh, f"SELECT count(*), sum(v) FROM s.t AT (VERSION => {snap})", init)
     check('a pinned snapshot scatters to that snapshot, not the newest', code == 0 and got == want, err or f'{got!r} != {want!r}')
+    # A snapshot before the newest, which the query names itself: scattered, each fragment at it, by the table's own name.
+    for q in [f"SELECT count(*), sum(v) FROM s.t AT (VERSION => {snap})",
+              f"SELECT d.label, count(*), sum(t.v) FROM s.t AT (VERSION => {snap}) t JOIN s.dim d ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+              f"SELECT 'now', count(*), sum(v) FROM s.t WHERE h = 1 UNION ALL SELECT 'then', count(*), sum(v) FROM s.t AT (VERSION => {snap}) WHERE h = 1 ORDER BY 1"]:
+        _, want, _ = cli(wh, q)
+        code, got, err = cli(wh, q, init)
+        _, plan, _ = cli(wh, 'EXPLAIN ANALYZE ' + q, init)
+        frags = [sql for _, sql in re.findall(r'REMOTE (n\d): (.*)', plan)]
+        check(f'an older snapshot, the single-node answer: {q}', code == 0 and got == want, err or f'{got!r} != {want!r}')
+        check(f'an older snapshot is scattered, pinned to it: {q}', len(frags) >= 3 and any(f'"s"."t" AS "q0" AT (VERSION => {snap})' in x for x in frags) and not any('\\0past' in x or 'past' in x.split('FROM')[1][:20] for x in frags),
+              frags[:1] or [l for l in plan.splitlines() if l.startswith('scatter: ')] or plan[-400:])
     _, now_want, _ = cli(wh, "SELECT count(*), sum(v) FROM s.t")
     _, now_got, _ = cli(wh, "SELECT count(*), sum(v) FROM s.t", init)
     check('after the commit, the newest snapshot scatters too', now_got == now_want, f'{now_got!r} != {now_want!r}')

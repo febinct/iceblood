@@ -260,7 +260,7 @@ def main():
     q = f"SELECT count(*), sum(v) FROM s.t AT (VERSION => {old})"
     right_or_failed(f'by metadata files, an older snapshot | {q}', cli(coord_store, q, by_files), cli(coord_store, q)[1], exact=True)
     _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + q, by_files)
-    # Such a query isn't scattered yet (its table's name can't be written for a fragment); it mustn't name the newest file.
+    # Its fragments pin that snapshot by the table's name: the newest file has another.
     check('by metadata files, an older snapshot is read by no newest file', '.metadata.json' not in plan, [l for l in plan.splitlines() if 'scatter' in l or 'REMOTE' in l][:3])
 
 
