@@ -8,7 +8,7 @@ scattered to run as before, and a name that isn't attached to be an error.
 
 Usage: python3 tests/scatter/run.py /path/to/iceblood
 """
-import os, re, socket, subprocess, sys, tempfile, time, urllib.request
+import os, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
 
 if len(sys.argv) < 2: sys.exit('usage: python3 tests/scatter/run.py ICEBLOOD_BINARY')
 BIN = os.path.abspath(sys.argv[1])
@@ -124,6 +124,7 @@ LOCAL = [
 
 def main():
     tmp = tempfile.mkdtemp(prefix='iceblood-scatter-')
+    TMP.append(tmp)
     wh = os.path.join(tmp, 'wh')
     setup = ["CREATE SCHEMA s",
              "CREATE TABLE s.t (k BIGINT, g VARCHAR, h INT, v BIGINT, x DECIMAL(12, 2), d DATE, w VARCHAR)"]
@@ -234,10 +235,15 @@ def main():
     check('after the commit, the newest snapshot scatters too', now_got == now_want, f'{now_got!r} != {now_want!r}')
 
 
+TMP = []
 try:
     main()
 finally:
     for p in NODES: p.terminate()
     for p in NODES: p.wait(timeout=10)
+# A run that passed leaves nothing; one that failed keeps its tables, to look at.
+for t in TMP:
+    if FAILED == 0: shutil.rmtree(t, ignore_errors=True)
+    else: print(f'its tables: {t}')
 print('all passed' if FAILED == 0 else f'{FAILED} failed')
 sys.exit(1 if FAILED else 0)

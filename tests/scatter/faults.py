@@ -10,7 +10,7 @@ query was still running. A commit after planning and before the nodes begin, whi
 
 Usage: python3 tests/scatter/faults.py /path/to/iceblood /path/to/s3sim
 """
-import re, os, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import re, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 if len(sys.argv) < 3: sys.exit('usage: python3 tests/scatter/faults.py ICEBLOOD S3SIM')
 BIN, S3SIM = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
@@ -140,6 +140,7 @@ def during(store, q, init, stores, act):
 
 def main():
     tmp = tempfile.mkdtemp(prefix='iceblood-faults-')
+    TMP.append(tmp)
     root = os.path.join(tmp, 'store')
     os.makedirs(os.path.join(root, 'wh'))
     coord_store = start_store(root)
@@ -255,11 +256,16 @@ def main():
     check('by metadata files, an older snapshot is read by no newest file', '.metadata.json' not in plan, [l for l in plan.splitlines() if 'scatter' in l or 'REMOTE' in l][:3])
 
 
+TMP = []
 try:
     main()
 finally:
     for p in PROCS:
         try: os.killpg(p.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError): p.kill()
+# A run that passed leaves nothing; one that failed keeps its tables, to look at.
+for t in TMP:
+    if FAILED == 0: shutil.rmtree(t, ignore_errors=True)
+    else: print(f'its tables: {t}')
 print('all passed' if FAILED == 0 else f'{FAILED} failed')
 sys.exit(1 if FAILED else 0)

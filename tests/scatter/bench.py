@@ -12,7 +12,7 @@ The table is written once into `--data` and used again by later runs with the sa
 Usage: python3 tests/scatter/bench.py ICEBLOOD S3SIM [--data DIR] [--rows MILLIONS] [--files N] [--workers W] [--runs R]
        [--latency-us US] [--mbps MB] [--link-mbps MB] [--only Q1,Q4]
 """
-import argparse, json, os, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import argparse, shutil, json, os, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 import pyarrow.ipc as ipc
 
 ap = argparse.ArgumentParser()
@@ -27,6 +27,7 @@ ap.add_argument('--latency-us', type=int, default=15000, help="the store's first
 ap.add_argument('--mbps', type=int, default=90, help='megabytes a second of each connection to the store')
 ap.add_argument('--link-mbps', type=int, default=600, help="megabytes a second of all of one server's connections")
 ap.add_argument('--only', default='', help='the queries to run, by name')
+ap.add_argument('--compact', action='store_true', help="the table's manifests rewritten into few, as maintenance leaves them, not one for each commit")
 ap.add_argument('--by-files', action='store_true', help="fragments name the table by its metadata file, which nodes (with --allow-paths) read without asking the store again")
 ap.add_argument('--nodes-trust', action='store_true', help="nodes keep what they cached without asking the store again: what a pinned snapshot would allow")
 ap.add_argument('--explain', action='store_true', help="print the coordinator's EXPLAIN ANALYZE of each query, warm")
@@ -151,6 +152,15 @@ def main():
     os.makedirs(os.path.join(root, 'wh'), exist_ok=True)
     if not os.path.exists(os.path.join(root, 'made')):
         make_data(root, Store(root, limited=False))
+    if A.compact:
+        plain, root = root, root + '-compact'
+        if not os.path.exists(os.path.join(root, 'made')):
+            shutil.rmtree(root, ignore_errors=True)
+            # A clone of the files where the disk can, so the copy takes no room until it changes.
+            subprocess.run(['cp', '-cR', plain, root] if sys.platform == 'darwin' else ['cp', '-R', '--reflink=auto', plain, root], check=True)
+            os.remove(os.path.join(root, 'made'))
+            cli(Store(root, limited=False), "CALL system.rewrite_manifests(table => 's.t')")
+            with open(os.path.join(root, 'made'), 'w') as f: f.write(f'{A.rows} {A.files} compact\n')
     stores = {name: Store(root, limited=True) for name in ['solo', 'coord', 'n1', 'n2', 'n3']}
     trust = None
     if A.nodes_trust or A.by_files:

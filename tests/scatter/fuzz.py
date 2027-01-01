@@ -10,7 +10,7 @@ is seen.
 
 Usage: python3 tests/scatter/fuzz.py /path/to/iceblood [--seed N] [--seeds K] [--queries Q]
 """
-import argparse, os, random, socket, subprocess, sys, tempfile, time, urllib.request
+import argparse, os, shutil, random, socket, subprocess, sys, tempfile, time, urllib.request
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
@@ -179,6 +179,7 @@ def run_seed(seed):
                   f'      scattered: {many[0]} {many[1][:400]!r} {many[2][:200]}', flush=True)
         if one[0] == 0 and 'REMOTE n' in cli(wh, 'EXPLAIN ANALYZE ' + q, init)[1]: scattered += 1
     for p in NODES: p.kill()
+    for p in NODES: p.wait(timeout=10)
     NODES.clear()
     if scattered < A.queries // 4:
         # Every seed's table has four files or more, and most queries can be scattered: a seed that scatters few has met a
@@ -187,6 +188,9 @@ def run_seed(seed):
         failed += 1
     print(f"{'ok    ' if failed == 0 else 'FAIL  '}seed {seed}: {A.queries} queries over {rows} rows, {scattered} scattered"
           + ('' if failed == 0 else f', {failed} differ; again: python3 tests/scatter/fuzz.py BIN --seed {seed}'), flush=True)
+    # A seed that passed leaves nothing; one that failed keeps its tables, to look at.
+    if failed == 0: shutil.rmtree(tmp, ignore_errors=True)
+    else: print(f'      its tables: {tmp}', flush=True)
     return failed, scattered
 
 
