@@ -60,6 +60,16 @@ priv fn scatter_path(t: TableInfo, lake: Lake) -> Vec<str> {
     if t.origin is .Relation { path } { full_name(path, lake) } else { [] }
 }
 
+/// With `false`, a server that fails fails the statement, as it did before statements ran again without it. It is there for
+/// the tests of the cluster in pkg/server, which have to see that a cluster that doesn't recover gives wrong answers.
+priv const SCATTER_RETRY_SETTING: str = "scatter_retry"
+
+/// Whether [[SCATTER_RETRY_SETTING]] is on, as it is unless set to `false`.
+priv fn scatter_retries(l: Lake) -> bool {
+    for (name, v) in l.kept.options { if name == SCATTER_RETRY_SETTING { return !(std.text.lower(std.text.trim(v)) is "false" | "off" | "0") } }
+    true
+}
+
 /// How long a server that failed is left out of scattered statements: longer than it takes a server to give up on a store
 /// that fails, so that the statements after a failure don't wait for that again. The first one after it asks the server again.
 priv const SCATTER_BENCH_NS: u64 = 30_000_000_000
@@ -518,7 +528,7 @@ priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, mut stmt: State
         if remotes.any(|ep: RemoteEndpoint| -> bool { std.text.eq_ignore_ascii_case(ep.mount, name) }) { continue }
         let .Some(k) = lake.mount_called(name) else { fail said("$SCATTER_SETTING names $name, which isn't an attached iceblood server") }
         let url: str = if lake.mounts[k].target is .Server(sm) { sm.config.url.clone() } else { "" }
-        if url.len() > 0 && benched(url, pool) {
+        if stmt.scatter_retry && url.len() > 0 && benched(url, pool) {
             stmt.scatter = [x.clone() for x in stmt.scatter if x != name]
             let left: str = if stmt.scatter.len() < 2 { "this server alone" } else { std.text.join(stmt.scatter, ", ") }
             stmt.scatter_lost.push("$name failed less than ${SCATTER_BENCH_NS / 1_000_000_000} s ago, so the statement runs over $left")
@@ -527,7 +537,7 @@ priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, mut stmt: State
         match try ensure_remote_endpoint(mut lake, k, pool, workers) {
             .Ok(ep) => remotes.push(move ep),
             .Err(e) => {
-                if pool.stopped() { fail e.clone() }
+                if pool.stopped() || !stmt.scatter_retry { fail e.clone() }
                 if url.len() > 0 { bench(url, pool) }
                 stmt.scatter = [x.clone() for x in stmt.scatter if x != name]
                 let left: str = if stmt.scatter.len() < 2 { "this server alone" } else { std.text.join(stmt.scatter, ", ") }

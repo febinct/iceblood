@@ -1,0 +1,266 @@
+/// A cluster in one process: servers over one folder, each answering over a socket of its own as `iceblood serve` does
+/// ([[attend]]), and a coordinator that scatters over them (`SET scatter_servers`). What it answers has to be what it answers
+/// alone.
+namespace server
+
+/// Servers that a coordinator scatters over.
+priv const NODES: u64 = 3
+
+/// A server of the tables of folder `dir`, which runs queries itself.
+priv fn node_site(dir: str) -> Site needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    slots.push_linear(Slot.new(move pool, engine.Lake.folder(dir).closed()))
+    let cfg = Config { workers: 2 }
+    let pg: PgShared = PgShared.new()
+    Site {
+        cfg: cfg, slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([0]), line: std.sync.Mutex.new<Line>(Line.new(1, 0, 0)), bell: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), client_bodies: std.sync.Mutex.new<Map<u64, u64>>(Map.new()), uploads: std.sync.Mutex.new<UploadLedger>(UploadLedger.new(DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_MAX_UPLOADS_TOTAL)), full: std.sync.Atomic.new(false), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new(MAX_SLOW)), threads: front_threads(8, 0, 256), queries: std.sync.Mutex.new<Registry>(Registry.new()), twins: std.sync.Mutex.new<Twins>(Twins.new()), flowing: std.sync.Mutex.new<Vec<Flowing>>([]),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(1, "")),
+        transactions: std.sync.Mutex.new<Transactions>(Transactions.new(1)), transaction_slots: std.sync.Semaphore.new(0), agent: Agent.new(Config {}), auth_state: AuthState.new(Config {}, [1u8; 32].to_vec()), pg: move pg, flight_state: std.sync.Mutex.new<FlightState>(FlightState.new()), out: .None,
+    }
+}
+
+/// Answers what connection `fd` asks until it goes away, or `stop`.
+priv fn serve_conn(move fd: std.os.Fd, s: Site, stop: view std.sync.WaitFlag, cuts: u64, mut queries: u64)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    let .Ok(p) = try std.sys.Poll.open() else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let d = open_desk(move p)
+    defer close_desk(move d)
+    let c: Conn = Conn.new(.Plain(move fd))
+    // A wait ends when there is more to read, or after a while with nothing: then it looks at `stop` again.
+    loop {
+        if cuts > 0 {
+            if (try c.receive()) is .Err(_) { break }
+            if std.bytes.starts_with(c.rx.view_of(), "POST /v1/query ") {
+                queries += 1
+                if queries % cuts == 0 { break }
+            }
+        }
+        if !attend(mut c, mut d, s) || stop.is_set() { break }
+        if (try c.wait(mut d.poller, std.sys.Clock.now() + NODE_IDLE_NS)) is .Err(_) { break }
+    }
+    c.close()
+}
+
+/// How often a server's connection looks at whether to stop, and how many a server answers at once.
+priv const NODE_IDLE_NS: u64 = 100_000_000
+priv const NODE_WORKERS: u64 = 2
+
+/// What a server does with the connections it takes, for a run: the faults a cluster has to come through with the same answers.
+@derive(Copy, Eq, Show)
+priv enum Weather {
+    Calm
+    /// Closes every `every`th connection at once, as a server that restarts or a network that resets.
+    Drops { every: u64 }
+    /// Closes every connection at once, as a server that is gone.
+    Down
+    /// Waits `ms` before it answers a connection.
+    Slow { ms: u64 }
+    /// Closes the connection instead of answering every `every`th query: a fragment that fails while it runs, not when it
+    /// connects, on a connection that the client has used before.
+    Cuts { every: u64 }
+}
+
+/// Takes connections of listener `l` for `s` one after the other until `stop`, in weather `w`: one of a server's [[NODE_WORKERS]].
+priv fn node_worker(l: std.os.Fd, s: Site, w: Weather, stop: view std.sync.WaitFlag)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    let taken: u64 = 0
+    let queries: u64 = 0
+    let cuts: u64 = if w is .Cuts { every } { every } else { 0 }
+    while !stop.is_set() {
+        match try std.sys.Net.accept_nonblocking(l) {
+            .Ok(fd) => {
+                taken += 1
+                let drop: bool = match w { .Down => true, .Drops { every } => taken % every == 0, _ => false }
+                if drop { std.sys.Net.close_quiet(move fd); continue }
+                if w is .Slow { ms } { if (try std.tasks.sleep(std.time.millis(ms.to_i64()))) is .Err(_) { std.sys.Net.close_quiet(move fd); return } }
+                serve_conn(move fd, s, stop, cuts, mut queries)
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return }
+                // Not the carrier's sleep: the engines' tasks run on the same ones.
+                if (try std.tasks.sleep(std.time.millis(2))) is .Err(_) { return }
+            }
+        }
+    }
+}
+
+/// The rows of `a`, one line each.
+priv fn lines_of(a: engine.Answer) -> str { std.text.join([std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()], "\n") }
+
+/// What `text` answers in `lake`, or what is wrong.
+priv fn asked(text: str, mut lake: engine.Lake, pool: objstore.Pool) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    match try engine.execute(text, [], mut lake, pool, engine.Limits {}) {
+        .Ok(a) => lines_of(a),
+        .Err(e) => "error: ${engine.reason(e)}",
+    }
+}
+
+/// Rows of table `s.t` in batches, a file of each, and a small table to join.
+priv fn cluster_setup() -> Vec<str> {
+    let out: Vec<str> = ["CREATE SCHEMA s", "CREATE TABLE s.t (k BIGINT, g VARCHAR, h INT, v BIGINT)"]
+    for b in 0..8u64 {
+        out.push("INSERT INTO s.t SELECT i, ['a','b','c','d'][1 + i % 4], (i % 3)::INT, (i * 7) % 1000 FROM range(${b * 500}, ${(b + 1) * 500}) r(i)")
+    }
+    out.push("DELETE FROM s.t WHERE k % 37 = 0")
+    out.push("CREATE TABLE s.dim (h INT, label VARCHAR)")
+    out.push("INSERT INTO s.dim VALUES (0, 'zero'), (1, 'one'), (NULL, 'none')")
+    out
+}
+
+priv fn cluster_queries() -> Vec<str> {
+    [
+        "SELECT g, count(*), sum(v), min(k), max(k) FROM s.t GROUP BY g ORDER BY g",
+        "SELECT d.label, count(*), sum(t.v) FROM s.t t JOIN s.dim d ON t.h = d.h GROUP BY d.label ORDER BY d.label",
+        "SELECT k, v FROM s.t ORDER BY v DESC, k LIMIT 7",
+        "SELECT count(*), sum(v) FROM s.t WHERE h = 1",
+    ]
+}
+
+/// Starts [[NODES]] servers over folder `dir` in `weather`, asks `queries` of a coordinator that scatters over them, set up with
+/// `more` too, and returns what went wrong: nothing where every answer is the coordinator's alone, over every calm server.
+priv fn cluster_run(dir: str, pool: objstore.Pool, weather: Vec<Weather>, queries: Vec<str>, more: Vec<str> = []) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env, std.tasks.Tasks, objstore.Host, objstore.Memory }
+{
+    let alone: engine.Lake = engine.Lake.folder(dir)
+    let bad: Vec<str> = []
+    let sites: Vec<Site> = Vec.new_linear<Site>()
+    let doors: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    let ports: Vec<u16> = []
+    for _ in 0..NODES {
+        match try node_site(dir) { .Ok(x) => sites.push_linear(move x), .Err(e) => bad.push("a server: $e") }
+        match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) {
+            .Ok(l) => {
+                if (try std.sys.Net.set_nonblocking(l, true)) is .Err(_) { bad.push("a listener blocks") }
+                match try std.sys.Net.local_port(l) { .Ok(p) => ports.push(p), .Err(_) => bad.push("a listener has no port") }
+                doors.push_linear(move l)
+            }
+            .Err(e) => bad.push("a listener: ${std.sys.IoKind.message(e.kind)}"),
+        }
+    }
+    if bad.len() == 0 {
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let nodes: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for k in 0..NODES { for _ in 0..NODE_WORKERS { nodes.push(fork { node_worker(doors[k], sites[k], weather[k], stop) }) } }
+            let coord: engine.Lake = engine.Lake.folder(dir)
+            let set: Vec<str> = ["ATTACH 'http://127.0.0.1:${ports[k]}' AS n${k + 1} (TYPE iceblood)" for k in 0..NODES]
+            set.push("SET scatter_servers = '${std.text.join(["n${k + 1}" for k in 0..NODES], ", ")}'")
+            set.append_cloned(more)
+            // As `iceblood --init`: clients can't attach catalogs.
+            let init: str = "$dir/coordinator.sql"
+            if (try std.sys.write_text(init, "${std.text.join(set, ";\n")};\n")) is .Err(_) { bad.push("can't write $init") }
+            else if (try coord.set_up_from(init)) is .Err(e) { bad.push("$init: ${engine.reason(e)}") }
+            for q in queries {
+                if bad.len() > 0 { break }
+                let want: str = asked(q, mut alone, pool)
+                let got: str = asked(q, mut coord, pool)
+                if got != want { bad.push("$q\n  alone:     $want\n  scattered: $got\n  weather:   $weather") }
+                // Where every server is calm, the query is on all of them.
+                if weather.all(|w: Weather| -> bool { w == .Calm }) {
+                    let plan: str = asked("EXPLAIN ANALYZE $q", mut coord, pool)
+                    for k in 0..NODES { if !plan.contains("REMOTE n${k + 1}") { bad.push("$q: not on n${k + 1}\n$plan") } }
+                }
+            }
+            coord.close()
+            stop.notify_all()
+            for t in move nodes { t.join_ok() }
+        }
+        stop.close()
+    }
+    Vec.drain_with<std.os.Fd>(move doors) { move x => std.sys.Net.close_quiet(move x) }
+    Vec.drain_with<Site>(move sites) { move x => shut(move x) }
+    alone.close()
+    bad
+}
+
+/// A number from `x`, the next of a sequence that one seed starts: splitmix64.
+priv fn draw(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E3779B97F4A7C15)
+    let z: u64 = x
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    z ^ (z >> 31)
+}
+
+/// The weather of each server for `seed`: calm about half the time, and at least one calm server.
+priv fn weather_of(seed: u64) -> Vec<Weather> {
+    let x: u64 = seed * 7919 + 1
+    let out: Vec<Weather> = []
+    for _ in 0..NODES {
+        let d: u64 = draw(mut x) % 100
+        out.push(if d < 45 { .Calm } else if d < 60 { .Drops { every: 2 + draw(mut x) % 3 } } else if d < 70 { .Down } else if d < 80 { .Slow { ms: 5 + draw(mut x) % 40 } } else { .Cuts { every: 1 + draw(mut x) % 3 } })
+    }
+    if !out.contains(.Calm) { out[(draw(mut x) % NODES)] = .Calm }
+    out
+}
+
+/// Queries for `seed`: those of [[cluster_queries]] with filters of its own.
+priv fn queries_of(seed: u64) -> Vec<str> {
+    let x: u64 = seed * 104729 + 3
+    let out: Vec<str> = cluster_queries()
+    for _ in 0..3 {
+        let lo: u64 = draw(mut x) % 4000
+        out.push("SELECT g, h, count(*), sum(v) FROM s.t WHERE k >= $lo AND v < ${draw(mut x) % 1000} GROUP BY g, h ORDER BY g, h")
+        out.push("SELECT k, g FROM s.t WHERE h = ${draw(mut x) % 3} ORDER BY v, k LIMIT ${1 + draw(mut x) % 20}")
+    }
+    out
+}
+
+/// Seeds that each start a cluster in weather of their own: [[CLUSTER_SEEDS]] from the first.
+priv const CLUSTER_SEEDS: u64 = 12
+
+/// The tables of [[cluster_setup]] in a new folder, and the pool to read them, or what went wrong.
+priv fn cluster_folder() -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Env, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { objstore.StoreError, std.sys.IoError, std.os.Errno } {
+    let dir: str = "${std.sys.temp_dir()}/iceblood-cluster-${(std.Uuid.v4()?).text()}"
+    std.sys.Fs.make_dir_all(dir)?
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    let made: engine.Lake = engine.Lake.folder(dir)
+    let bad: Vec<str> = []
+    for q in cluster_setup() {
+        let r: str = asked(q, mut made, pool)
+        if r.starts_with("error: ") { bad.push("setup, $q: $r") }
+    }
+    made.close()
+    pool.close()
+    (dir, bad)
+}
+
+test "a coordinator over servers in this process answers as it does alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let (dir, bad) = cluster_folder()?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        if bad.len() == 0 { bad = cluster_run(dir, pool, [Weather.Calm for _ in 0..NODES], cluster_queries()) }
+        for seed in 1..CLUSTER_SEEDS + 1 {
+            if bad.len() > 0 { break }
+            for b in cluster_run(dir, pool, weather_of(seed), queries_of(seed)) { bad.push("seed $seed: $b") }
+        }
+        pool.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        for b in bad { std.sys.Stdio.eprintln(b) }
+        assert bad.len() == 0
+    }
+}
+
+test "a cluster that doesn't run again without a server that fails is caught" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let (dir, made) = cluster_folder()?
+        assert made.len() == 0
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+        // Seed 1 has a server that is down, which the coordinator meets while it plans; seed 7 one that cuts every query while
+        // it runs. Each has to come out wrong, or the seeds above prove nothing.
+        let caught: Vec<u64> = []
+        for seed in [1u64, 7] {
+            if cluster_run(dir, pool, weather_of(seed), cluster_queries(), ["SET scatter_retry = false"]).len() > 0 { caught.push(seed) }
+        }
+        pool.close()
+        let _ = try std.sys.Fs.remove_tree(dir)
+        assert caught == [1u64, 7]
+    }
+}
