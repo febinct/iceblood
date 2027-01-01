@@ -236,7 +236,8 @@ def main():
     with open(by_files, 'w') as f:
         for i, n in enumerate([Node(root, ['--init', trust, '--allow-paths']) for _ in range(3)]):
             f.write(f"ATTACH 'http://127.0.0.1:{n.port}' AS n{i + 1} (TYPE iceblood);\n")
-        f.write("SET scatter_servers = 'n1, n2, n3';\nSET scatter_metadata_files = true;\n")
+        # No scatter_metadata_files: its default, auto, takes the nodes at their word that they allow paths.
+        f.write("SET scatter_servers = 'n1, n2, n3';\n")
     for round in ('before', 'after'):
         for q in QUERIES:
             right_or_failed(f'by metadata files, {round} a commit | {q[:60]}', cli(coord_store, q, by_files), cli(coord_store, q)[1], exact=True)
@@ -249,6 +250,13 @@ def main():
             old = old.splitlines()[-1]
             code, _, err, _ = cli(coord_store, "INSERT INTO s.t SELECT i, 'y', 2, 5, 2.0, DATE '2026-02-01' FROM range(910000, 912000) r(i)")
             check('by metadata files: the commit goes through', code == 0, err)
+    # Off by hand, and for the first nodes, which don't allow paths: the table's name and its snapshot.
+    names = os.path.join(tmp, 'names.sql')
+    with open(names, 'w') as f: f.write(open(by_files).read() + "SET scatter_metadata_files = false;\n")
+    for label, at in (('set off', names), ('nodes that allow no paths', init)):
+        _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + QUERIES[0], at)
+        frags = re.findall(r'REMOTE n\d: (.*)', plan)
+        check(f'by metadata files {label}: fragments name the table at its snapshot', len(frags) >= 3 and all('AT (VERSION' in x and '.metadata.json' not in x for x in frags), frags[:1] or plan[-400:])
     q = f"SELECT count(*), sum(v) FROM s.t AT (VERSION => {old})"
     right_or_failed(f'by metadata files, an older snapshot | {q}', cli(coord_store, q, by_files), cli(coord_store, q)[1], exact=True)
     _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + q, by_files)

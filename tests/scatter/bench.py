@@ -28,7 +28,7 @@ ap.add_argument('--mbps', type=int, default=90, help='megabytes a second of each
 ap.add_argument('--link-mbps', type=int, default=600, help="megabytes a second of all of one server's connections")
 ap.add_argument('--only', default='', help='the queries to run, by name')
 ap.add_argument('--compact', action='store_true', help="the table's manifests rewritten into few, as maintenance leaves them, not one for each commit")
-ap.add_argument('--by-files', action='store_true', help="fragments name the table by its metadata file, which nodes (with --allow-paths) read without asking the store again")
+ap.add_argument('--by-files', action='store_true', help="nodes allow paths, so fragments name the table by its metadata file, which they read without asking the store again")
 ap.add_argument('--nodes-trust', action='store_true', help="nodes keep what they cached without asking the store again: what a pinned snapshot would allow")
 ap.add_argument('--explain', action='store_true', help="print the coordinator's EXPLAIN ANALYZE of each query, warm")
 A = ap.parse_args()
@@ -172,7 +172,7 @@ def main():
     with open(init, 'w') as f:
         for i, n in enumerate(nodes): f.write(f"ATTACH 'http://127.0.0.1:{n.port}' AS n{i + 1} (TYPE iceblood);\n")
         f.write("SET scatter_servers = 'n1, n2, n3';\n")
-        if A.by_files: f.write("SET scatter_metadata_files = true;\n")
+        if not A.by_files: f.write("SET scatter_metadata_files = false;\n")
     solo, coord = Server(stores['solo']), Server(stores['coord'], init)
     solo.start()
     coord.start()

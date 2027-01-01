@@ -134,7 +134,7 @@ and these headers, before any data:
 
 `POST /v1/schema` answers with `Iceblood-Estimated-Rows: N` when the planner can estimate the result's row count from metadata already loaded by planning without reading extra data files (for `SELECT * FROM t`, the row count of `t`'s current snapshot). The header is omitted when the estimate is unknown or when the caller reads through a restricted barrier such as a secure view whose underlying cardinality would otherwise be revealed.
 
-`"features"` in `GET /v1/server` advertises optional protocol additions: `"types"` (`Iceblood-Types: sql`), `"estimates"` (`Iceblood-Estimated-Rows`), and `"uploads"` (`POST`/`DELETE /v1/upload` and `iceblood_upload(...)`, present only when `--allow-writes` is enabled). Clients must accept servers whose `/v1/server` JSON omits `"features"`.
+`"features"` in `GET /v1/server` advertises optional protocol additions: `"types"` (`Iceblood-Types: sql`), `"estimates"` (`Iceblood-Estimated-Rows`), `"uploads"` (`POST`/`DELETE /v1/upload` and `iceblood_upload(...)`, present only when `--allow-writes` is enabled), and `"paths"` (queries may name any path or URL: `--allow-paths`). Clients must accept servers whose `/v1/server` JSON omits `"features"`.
 
 The body is stream 0. A result of one stream therefore takes one round trip, and a small result always
 has one stream. When there are more, the client fetches the others with `GET /v1/query/ID/N`, each on
