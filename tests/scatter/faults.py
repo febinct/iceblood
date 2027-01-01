@@ -232,6 +232,30 @@ def main():
     check('a commit between planning and the nodes: the nodes read the snapshot planned', code == 0 and rows == before,
           f'exit {code}: {rows!r} != {before!r} {err[-200:]}')
 
+    # A coordinator that keeps running leaves a node that failed out for a while: only the first query waits for it to give up.
+    import pyarrow.ipc as ipc
+    port = free_port()
+    coord = subprocess.Popen([BIN, 'serve', '--folder', WH, '--listen', f'127.0.0.1:{port}', '--init', init], env=store_env(coord_store),
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    PROCS.append(coord)
+    wait_http(f'http://127.0.0.1:{port}/v1/server')
+    def ask(sql):
+        t = time.time()
+        with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}/v1/query', data=sql.encode(), method='POST'), timeout=LIMIT_S) as r:
+            return ipc.open_stream(r).read_all().to_pylist(), time.time() - t
+    q = QUERIES[0]
+    healthy, _ = ask(q)
+    knobs(nodes[1].store, fail_every=1)
+    first, t1 = ask(q)
+    second, t2 = ask(q)
+    plan = '\n'.join(str(v) for r in ask('EXPLAIN ANALYZE ' + q)[0] for v in r.values())
+    knobs(nodes[1].store, fail_every=0)
+    check('a served coordinator, a node failing: the answer, after the node gives up', first == healthy, f'{t1:.1f} s')
+    check(f'the next query leaves the node out and waits for nothing ({t1:.1f} s, then {t2:.1f} s)', second == healthy and t2 < 5, f'{t2:.1f} s')
+    check('the plan says that it failed a while ago', 'scatter: n2 failed less than 30 s ago' in plan and 'REMOTE n2' not in plan,
+          [l for l in plan.splitlines() if l.startswith('scatter: ')] or plan[-400:])
+    coord.kill(); coord.wait(timeout=10)
+
     # Fragments that name the table by the metadata file that the coordinator read, for nodes that allow paths and keep what they
     # cached without asking: the same answers, and after a commit the new file, which nodes that cached the old one read too.
     trust = os.path.join(tmp, 'trust.sql')

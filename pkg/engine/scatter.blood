@@ -60,6 +60,29 @@ priv fn scatter_path(t: TableInfo, lake: Lake) -> Vec<str> {
     if t.origin is .Relation { path } { full_name(path, lake) } else { [] }
 }
 
+/// How long a server that failed is left out of scattered statements: longer than it takes a server to give up on a store
+/// that fails, so that the statements after a failure don't wait for that again. The first one after it asks the server again.
+priv const SCATTER_BENCH_NS: u64 = 30_000_000_000
+
+priv fn bench_key(url: str) -> str { "scatter benched\0$url" }
+
+/// Leaves the server at `url` out of this process's scattered statements for [[SCATTER_BENCH_NS]].
+priv fn bench(url: str, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
+    pool.cache.put(bench_key(url), std.bytes.of_str("${std.sys.Clock.now() + SCATTER_BENCH_NS}"))
+}
+
+/// Whether the server at `url` failed less than [[SCATTER_BENCH_NS]] ago.
+priv fn benched(url: str, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(b) = pool.cache.get(bench_key(url)) else { return false }
+    let until: u64 = std.text.parse_u64(std.text.from_utf8_lossy(b)) catch { _ => return false }
+    std.sys.Clock.now() < until
+}
+
+/// Benches the server of `remotes` called `name`.
+priv fn bench_named(name: str, remotes: Vec<RemoteEndpoint>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
+    for ep in remotes { if std.text.eq_ignore_ascii_case(ep.mount, name) { bench(ep.config.url, pool) } }
+}
+
 /// The server of `servers` whose failure `e` is, where running again without it may give the answer: it couldn't be reached,
 /// its store or its engine failed, or it took too long. Not for a mistake in the query, which another server would make too.
 priv fn failed_server(e: exec.Error, servers: Vec<str>) -> Option<str> {
@@ -490,14 +513,22 @@ priv fn may_give_rows(t: tabular.Table, e: tabular.Entry, scans: Vec<Vec<tabular
 /// `remotes` with a live endpoint for each of `servers` too, which statements don't name. A name that no attached server has
 /// is an error, not a quiet single-server run.
 /// One that can't be reached is left out of `stmt`'s servers, as [[without_server]] leaves out one that fails later.
-priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, mut stmt: Statement, mut lake: Lake, pool: objstore.Pool, workers: u64) needs { objstore.Host } fails { Error } {
+priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, mut stmt: Statement, mut lake: Lake, pool: objstore.Pool, workers: u64) needs { std.sys.Fs, std.sys.Clock, objstore.Host } fails { Error } {
     for name in stmt.scatter.clone() {
         if remotes.any(|ep: RemoteEndpoint| -> bool { std.text.eq_ignore_ascii_case(ep.mount, name) }) { continue }
         let .Some(k) = lake.mount_called(name) else { fail said("$SCATTER_SETTING names $name, which isn't an attached iceblood server") }
+        let url: str = if lake.mounts[k].target is .Server(sm) { sm.config.url.clone() } else { "" }
+        if url.len() > 0 && benched(url, pool) {
+            stmt.scatter = [x.clone() for x in stmt.scatter if x != name]
+            let left: str = if stmt.scatter.len() < 2 { "this server alone" } else { std.text.join(stmt.scatter, ", ") }
+            stmt.scatter_lost.push("$name failed less than ${SCATTER_BENCH_NS / 1_000_000_000} s ago, so the statement runs over $left")
+            continue
+        }
         match try ensure_remote_endpoint(mut lake, k, pool, workers) {
             .Ok(ep) => remotes.push(move ep),
             .Err(e) => {
                 if pool.stopped() { fail e.clone() }
+                if url.len() > 0 { bench(url, pool) }
                 stmt.scatter = [x.clone() for x in stmt.scatter if x != name]
                 let left: str = if stmt.scatter.len() < 2 { "this server alone" } else { std.text.join(stmt.scatter, ", ") }
                 let why: str = reason(e)
