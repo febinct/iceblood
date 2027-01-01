@@ -19,9 +19,15 @@ priv struct Slice {
     priv table: u64,
     priv snapshot: i64,
     priv files: Vec<str>,
+    /// The metadata file to read the table from instead of its name and snapshot, or "": see [[scatter_metadata_files]].
+    priv url: str = "",
 }
 
 priv const SCATTER_SETTING: str = "scatter_servers"
+
+/// With `true`, fragments name each table by the metadata file this statement planned with, see [[scatter_metadata_files]]. The
+/// servers then have to allow paths (`--allow-paths`).
+priv const SCATTER_FILES_SETTING: str = "scatter_metadata_files"
 
 /// The most rows of a top-N that each server sends: its `LIMIT` and `OFFSET` together.
 priv const SCATTER_TOP_ROWS: u64 = 10000
@@ -45,6 +51,31 @@ priv fn scatter_servers(l: Lake) -> Vec<str> {
         return out
     }
     []
+}
+
+/// Whether [[SCATTER_FILES_SETTING]] is on.
+priv fn scatter_by_files(l: Lake) -> bool {
+    for (name, value) in l.kept.options {
+        if name == SCATTER_FILES_SETTING { return std.text.lower(std.text.trim(value)) is "true" | "on" | "1" }
+    }
+    false
+}
+
+/// For each of `tables`, the metadata file that this statement read it from, where its newest snapshot is the one planned, or "".
+/// A fragment that names it is read from what a server cached without asking the store again: a metadata file doesn't change
+/// (with `validate_external_file_cache` as `NO_VALIDATION`, or for 5 minutes where its name has a UUID). This server asked.
+priv fn scatter_metadata_files(tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<str> { [metadata_file_of(t, pool) for t in tables] }
+
+priv fn metadata_file_of(t: TableInfo, pool: objstore.Pool) -> str {
+    let .Some(snap) = t.table.snapshot else { return "" }
+    if t.remote is .Some(_) || t.source is .Some(_) || t.upload is .Some(_) { return "" }
+    let at: str = t.table.location
+    let dir: str = if at.ends_with("/") { at[0..at.len() - 1].clone() } else { at.clone() }
+    let .Some(seen) = pool.last_seen(dir) else { return "" }
+    if seen.doc.len() == 0 || !seen.url.starts_with("$dir/metadata/") { return "" }
+    let .Ok(m) = try iceberg.parse_metadata(seen.doc, .None) else { return "" }
+    if !(m.snapshot is .Some(s) && s.id == snap.id) { return "" }
+    seen.url.clone()
 }
 
 /// `p` with every aggregate over a scan that can be scattered over `servers` scattered, and the rest as it was.
@@ -231,7 +262,7 @@ priv fn scatter_union(mut r: Runner, input: Plan, part: Plan, servers: Vec<str>,
     for (k, files_k) in frags {
         // Each fragment's part under columns of its own.
         let mine: Plan = Plan.Project { input: part.clone(), items: [(new_id(mut r, r.columns[o].typ), exec.Ex.col(o, r.columns[o].typ)) for o in outs] }
-        let slices: Vec<Slice> = [Slice { table: t, snapshot: snap, files: if t == table { files_k.clone() } else { [] } } for (t, snap) in snapshots]
+        let slices: Vec<Slice> = [Slice { table: t, snapshot: snap, files: if t == table { files_k.clone() } else { [] }, url: if t < r.scatter_files.len() { r.scatter_files[t].clone() } else { "" } } for (t, snap) in snapshots]
         let (sql, opaque) = match plan_sql_with_ctes_opaque(mine, r.columns, r.tables, names, r.shared, [], slices) {
             .Ok(x) => x,
             .Err(why) => { return .Err("its fragments can't be written as SQL: $why") },

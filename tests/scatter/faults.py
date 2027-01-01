@@ -10,7 +10,7 @@ query was still running. A commit after planning and before the nodes begin, whi
 
 Usage: python3 tests/scatter/faults.py /path/to/iceblood /path/to/s3sim
 """
-import os, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import re, os, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 if len(sys.argv) < 3: sys.exit('usage: python3 tests/scatter/faults.py ICEBLOOD S3SIM')
 BIN, S3SIM = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
@@ -61,14 +61,14 @@ def knobs(port, **k):
 
 
 class Node:
-    def __init__(self, root):
-        self.store = start_store(root)
+    def __init__(self, root, extra=None):
+        self.store, self.extra = start_store(root), extra or ['--no-init']
         self.port = free_port()
         self.proc = None
         self.start()
 
     def start(self):
-        self.proc = subprocess.Popen([BIN, 'serve', '--folder', WH, '--listen', f'127.0.0.1:{self.port}', '--no-init'],
+        self.proc = subprocess.Popen([BIN, 'serve', '--folder', WH, '--listen', f'127.0.0.1:{self.port}'] + self.extra,
                                      env=store_env(self.store), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         PROCS.append(self.proc)
         wait_http(f'http://127.0.0.1:{self.port}/v1/server')
@@ -226,6 +226,33 @@ def main():
     code, rows, err, _ = out['r']
     check('a commit between planning and the nodes: the nodes read the snapshot planned', code == 0 and rows == before,
           f'exit {code}: {rows!r} != {before!r} {err[-200:]}')
+
+    # Fragments that name the table by the metadata file that the coordinator read, for nodes that allow paths and keep what they
+    # cached without asking: the same answers, and after a commit the new file, which nodes that cached the old one read too.
+    trust = os.path.join(tmp, 'trust.sql')
+    with open(trust, 'w') as f: f.write("SET validate_external_file_cache = 'NO_VALIDATION';\n")
+    by_files = os.path.join(tmp, 'by_files.sql')
+    with open(by_files, 'w') as f:
+        for i, n in enumerate([Node(root, ['--init', trust, '--allow-paths']) for _ in range(3)]):
+            f.write(f"ATTACH 'http://127.0.0.1:{n.port}' AS n{i + 1} (TYPE iceblood);\n")
+        f.write("SET scatter_servers = 'n1, n2, n3';\nSET scatter_metadata_files = true;\n")
+    for round in ('before', 'after'):
+        for q in QUERIES:
+            right_or_failed(f'by metadata files, {round} a commit | {q[:60]}', cli(coord_store, q, by_files), cli(coord_store, q)[1], exact=True)
+        _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + QUERIES[0], by_files)
+        frags = re.findall(r'REMOTE n\d: (.*)', plan)
+        check(f'by metadata files, {round} a commit: fragments name the file, with no snapshot',
+              len(frags) >= 3 and all(re.search(r"FROM 's3://[^']*/metadata/[^']*\.metadata\.json' AS", x) and 'AT (VERSION' not in x for x in frags), frags[:1] or plan[-400:])
+        if round == 'before':
+            _, old, _, _ = cli(coord_store, "SELECT snapshot_id FROM iceberg_snapshots('s.t') ORDER BY sequence_number DESC LIMIT 1")
+            old = old.splitlines()[-1]
+            code, _, err, _ = cli(coord_store, "INSERT INTO s.t SELECT i, 'y', 2, 5, 2.0, DATE '2026-02-01' FROM range(910000, 912000) r(i)")
+            check('by metadata files: the commit goes through', code == 0, err)
+    q = f"SELECT count(*), sum(v) FROM s.t AT (VERSION => {old})"
+    right_or_failed(f'by metadata files, an older snapshot | {q}', cli(coord_store, q, by_files), cli(coord_store, q)[1], exact=True)
+    _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + q, by_files)
+    # Such a query isn't scattered yet (its table's name can't be written for a fragment); it mustn't name the newest file.
+    check('by metadata files, an older snapshot is read by no newest file', '.metadata.json' not in plan, [l for l in plan.splitlines() if 'scatter' in l or 'REMOTE' in l][:3])
 
 
 try:

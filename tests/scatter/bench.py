@@ -27,6 +27,7 @@ ap.add_argument('--latency-us', type=int, default=15000, help="the store's first
 ap.add_argument('--mbps', type=int, default=90, help='megabytes a second of each connection to the store')
 ap.add_argument('--link-mbps', type=int, default=600, help="megabytes a second of all of one server's connections")
 ap.add_argument('--only', default='', help='the queries to run, by name')
+ap.add_argument('--by-files', action='store_true', help="fragments name the table by its metadata file, which nodes (with --allow-paths) read without asking the store again")
 ap.add_argument('--nodes-trust', action='store_true', help="nodes keep what they cached without asking the store again: what a pinned snapshot would allow")
 ap.add_argument('--explain', action='store_true', help="print the coordinator's EXPLAIN ANALYZE of each query, warm")
 A = ap.parse_args()
@@ -87,12 +88,13 @@ class Store:
 
 
 class Server:
-    def __init__(self, store, init=None):
-        self.store, self.init, self.port, self.proc = store, init, free_port(), None
+    def __init__(self, store, init=None, paths=False):
+        self.store, self.init, self.paths, self.port, self.proc = store, init, paths, free_port(), None
 
     def start(self):
         args = [BIN, 'serve', '--folder', WH, '--listen', f'127.0.0.1:{self.port}', '--workers', str(A.workers)]
         args += ['--init', self.init] if self.init else ['--no-init']
+        if self.paths: args.append('--allow-paths')
         self.proc = subprocess.Popen(args, env=store_env(self.store.port), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                      start_new_session=True)
         PROCS.append(self.proc)
@@ -151,15 +153,16 @@ def main():
         make_data(root, Store(root, limited=False))
     stores = {name: Store(root, limited=True) for name in ['solo', 'coord', 'n1', 'n2', 'n3']}
     trust = None
-    if A.nodes_trust:
+    if A.nodes_trust or A.by_files:
         trust = os.path.join(data, 'node.sql')
         with open(trust, 'w') as f: f.write("SET validate_external_file_cache = 'NO_VALIDATION';\n")
-    nodes = [Server(stores[n], trust) for n in ['n1', 'n2', 'n3']]
+    nodes = [Server(stores[n], trust, paths=A.by_files) for n in ['n1', 'n2', 'n3']]
     for n in nodes: n.start()
     init = os.path.join(data, 'coordinator.sql')
     with open(init, 'w') as f:
         for i, n in enumerate(nodes): f.write(f"ATTACH 'http://127.0.0.1:{n.port}' AS n{i + 1} (TYPE iceblood);\n")
         f.write("SET scatter_servers = 'n1, n2, n3';\n")
+        if A.by_files: f.write("SET scatter_metadata_files = true;\n")
     solo, coord = Server(stores['solo']), Server(stores['coord'], init)
     solo.start()
     coord.start()
