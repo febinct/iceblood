@@ -17,7 +17,7 @@ Homebrew covers macOS 15+ on Apple Silicon and Linux. The [Python](python.md#ins
 
 | System | Command |
 |---|---|
-| macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.4.2/iceblood-0.4.2-macos-arm64.tar.gz \| tar -xz iceblood` |
+| macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.5.0/iceblood-0.5.0-macos-arm64.tar.gz \| tar -xz iceblood` |
 | Debian 12+, Ubuntu 22.04+ | `sudo apt install ./iceblood_*.deb` |
 | Fedora, RHEL 9+ | `sudo dnf install ./iceblood-*.rpm` |
 | Windows (x86-64) | unpack `iceblood-*-windows-x86_64.zip` |
@@ -25,7 +25,7 @@ Homebrew covers macOS 15+ on Apple Silicon and Linux. The [Python](python.md#ins
 The files are on the [releases page](https://github.com/nicosuave/iceblood/releases/latest), each with its SHA-256 sum in a `.sha256` file. The Linux builds are for x86-64 and ARM64 and need glibc 2.34 or later; x86-64 builds need a CPU with AVX2. On any such system, an archive works without a package manager:
 
 ```sh
-curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.4.2/iceblood-0.4.2-linux-x86_64.tar.gz | tar -xz iceblood
+curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.5.0/iceblood-0.5.0-linux-x86_64.tar.gz | tar -xz iceblood
 ./iceblood "SELECT version()"
 ```
 
@@ -37,11 +37,11 @@ The examples below run `./iceblood` from the current directory. With an installe
 
 ## Build from source
 
-Supported platforms: Linux (x86-64 and ARM64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.24.
+Supported platforms: Linux (x86-64 and ARM64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.25.
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.24/tools/install/install.sh
-sh install.sh --version 0.0.24
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
