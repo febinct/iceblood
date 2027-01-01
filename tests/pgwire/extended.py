@@ -50,6 +50,19 @@ def run(binary: str):
             assert parse_param_description(msgs[1][1]) == [OID_INT2, OID_INT8]
             assert [f["type_oid"] for f in parse_row_description(msgs[2][1])] == [OID_INT2, OID_INT2]
 
+            # The largest UINT128 has 39 digits, more than a numeric parameter can hold.
+            most = str(2**128 - 1).encode()
+            c.sendall(
+                make_parse("vast", "SELECT $1::UINT128")
+                + make_describe(b"S", "vast")
+                + make_bind("", "vast", params=[most])
+                + make_execute("")
+                + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert parse_param_description(msgs[1][1]) == [OID_TEXT]
+            assert [parse_data_row(b) for t, b in msgs if t == b"D"] == [[most]], msgs
+
             # 1. Empty / whitespace / comment-only SQL in Extended Query (named & unnamed)
             for idx, empty_sql in enumerate(["", "   \n\t ", "-- only comment", "/* outer /* inner */ done */"]):
                 sname = "" if idx == 0 else f"empty_{idx}"
