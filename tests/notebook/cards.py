@@ -17,7 +17,7 @@ with sync_playwright() as pw:
     for page in [root/'index.html']+sorted(root.glob('*/index.html')):
         at=page.parent.relative_to(root).as_posix(); p=b.new_page(viewport={'width':564,'height':564},device_scale_factor=2); p.add_init_script(LISTEN)
         try:
-            p.goto(f'http://127.0.0.1:{s.server_port}/{"" if at=="." else at+"/"}?player'); p.wait_for_function(SHOWN,timeout=60000); p.wait_for_timeout(1500)
+            p.goto(f'http://127.0.0.1:{s.server_port}/{"" if at=="." else at+"/"}?player&run'); p.wait_for_function(SHOWN,timeout=120000); p.wait_for_timeout(1500)
             if 'Failed' in p.evaluate('said'): raise Exception('its query failed')
             p.screenshot(path=page.parent/'card.png'); print('ok  ',at,flush=True)
         except Exception as e: bad+=1; print('BAD ',at,str(e).split('\n')[0],flush=True)
