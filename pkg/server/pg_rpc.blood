@@ -24,6 +24,8 @@ struct PgAsk {
     /// Whether the client knows the columns already.
     described: bool = false
     copy: Option<PgCopyShape> = .None
+    /// Whether the session's mode is read-only. The transaction in the engine doesn't know, as it can change before the first query.
+    only_reads: bool = false
 }
 
 /// What came of it. The rows are in `kept` if they were to stay here.
@@ -222,7 +224,7 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
         else if !s.cfg.engine { limit_ms = server_ms }
     }
     let over: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    let got: Result<engine.Answer, engine.Error> = if limit_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values) } else {
+    let got: Result<engine.Answer, engine.Error> = if limit_ms == 0 { pg_through(within, s, k, r, id, ask.sql, values, ask.only_reads) } else {
         let done: std.sync.WaitFlag = std.sync.WaitFlag.new()
         scope {
             let timer: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -231,7 +233,7 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
                     s.slots[k].pool.stop()
                 }
             }
-            let a: Result<engine.Answer, engine.Error> = pg_through(within, s, k, r, id, ask.sql, values)
+            let a: Result<engine.Answer, engine.Error> = pg_through(within, s, k, r, id, ask.sql, values, ask.only_reads)
             done.notify_all()
             timer.join_ok()
             move a
@@ -248,11 +250,11 @@ priv fn pg_carry_out(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id
     }
 }
 
-priv fn pg_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>) -> Result<engine.Answer, engine.Error>
+priv fn pg_through(within: Option<otlp.Place>, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>, only_reads: bool) -> Result<engine.Answer, engine.Error>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory }
 {
     try {
-        let (a, _) = carry_through(within, s, k, r, id, text, values, .None, false, true, s.cfg.max_result_bytes)?
+        let (a, _) = carry_through(within, s, k, r, id, text, values, .None, false, true, s.cfg.max_result_bytes, only_reads)?
         move a
     }
 }
@@ -614,11 +616,11 @@ priv fn whole_body_bytes(mut d: Desk, s: Site, at: Seat, move p: Reply) -> Optio
 
 // ---- Multi-process PG transaction begin/end helpers ----
 
-/// Opens a transaction for a session, which holds an engine from then on. Returns its id.
-priv fn pg_front_tx_begin(mut c: Conn, mut d: Desk, s: Site, caller: Option<auth.SecurityContext>) -> Result<str, pgwire.ErrorInfo>
+/// Opens a transaction for a session, which holds an engine from then on. One that only `reads` takes no scope. Returns its id.
+priv fn pg_front_tx_begin(mut c: Conn, mut d: Desk, s: Site, caller: Option<auth.SecurityContext>, reads: bool = false) -> Result<str, pgwire.ErrorInfo>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process }
 {
-    match (try begin_for(mut c, mut d, s, caller)) { .Ok(id) => .Ok(id), .Err(f) => .Err(pg_error_from(f)) }
+    match (try begin_for(mut c, mut d, s, caller, reads)) { .Ok(id) => .Ok(id), .Err(f) => .Err(pg_error_from(f)) }
 }
 
 /// Commits a session's transaction, or takes it back.
@@ -833,6 +835,7 @@ priv fn encode_ask(ask: PgAsk) -> std.bytes.Bytes {
     push_format_opts(ask.format, mut out)
     pg_put_be64(mut out, ask.timeout_ms)
     out.push_byte(if ask.described { 1u8 } else { 0u8 })
+    out.push_byte(if ask.only_reads { 1u8 } else { 0u8 })
     out.push_byte(if ask.copy is .Some(_) { 1u8 } else { 0u8 })
     if ask.copy is .Some(x) {
         out.push_byte(match x.format { .Text => 0u8, .Csv => 1u8, .Binary => 2u8 })
@@ -880,6 +883,7 @@ priv fn decode_ask(b: [u8]) -> PgAsk fails { Fault } {
     let timeout_ms: u64 = read_be64(b, at)
     at += 8
     let described: bool = read_byte(b, mut at)? != 0u8
+    let only_reads: bool = read_byte(b, mut at)? != 0u8
     let copy: Option<PgCopyShape> = if read_byte(b, mut at)? == 0u8 { .None } else {
         let format: PgCopyFormat = match read_byte(b, mut at)? { 1u8 => .Csv, 2u8 => .Binary, _ => .Text }
         let delimiter: u8 = read_byte(b, mut at)?
@@ -888,5 +892,5 @@ priv fn decode_ask(b: [u8]) -> PgAsk fails { Fault } {
         let escape: u8 = read_byte(b, mut at)?
         .Some(PgCopyShape { format: format, delimiter: delimiter, header: header, quote: quote, escape: escape, null_str: read_len_str(b, mut at)? })
     }
-    PgAsk { sql: sql, oids: oids, formats: formats, params: params, results: results, format: opts, timeout_ms: timeout_ms, described: described, copy: copy }
+    PgAsk { sql: sql, oids: oids, formats: formats, params: params, results: results, format: opts, timeout_ms: timeout_ms, described: described, copy: copy, only_reads: only_reads }
 }
