@@ -60,6 +60,34 @@ priv fn scatter_path(t: TableInfo, lake: Lake) -> Vec<str> {
     if t.origin is .Relation { path } { full_name(path, lake) } else { [] }
 }
 
+/// The server of `servers` whose failure `e` is, where running again without it may give the answer: it couldn't be reached,
+/// its store or its engine failed, or it took too long. Not for a mistake in the query, which another server would make too.
+priv fn failed_server(e: exec.Error, servers: Vec<str>) -> Option<str> {
+    let .Remote { server, error } = e else { return .None }
+    if !(error.kind is .Io | .Timeout) { return .None }
+    for n in servers { if std.text.eq_ignore_ascii_case(n, server) { return .Some(n.clone()) } }
+    .None
+}
+
+/// Whether a statement that failed may run again: no row of it has left, nor will any of the failed run.
+priv fn may_run_again(outlet: Option<view exec.Outlet>, flow: Option<view std.sync.Shared<exec.Flow>>) -> bool {
+    if outlet is .Some(_) { return false }
+    match flow { .Some(f) => f.with(|x: exec.Flow| -> bool { !x.has_any() && x.restart() }), .None => true }
+}
+
+/// `s` without server `bad`, which failed with `e`, over the other servers, or on this one alone where fewer than two are
+/// left. Each failure takes a server away, so a statement runs again at most once for each.
+priv fn without_server(s: Statement, bad: str, e: exec.Error) -> Statement {
+    let again: Statement = s.clone()
+    again.scatter = [x.clone() for x in s.scatter if x != bad]
+    let left: str = if again.scatter.len() < 2 { "this server alone" } else { std.text.join(again.scatter, ", ") }
+    if again.scatter.len() < 2 { again.scatter = [] }
+    let why: str = if e is .Remote { error, .. } { error.message.clone() } else { "" }
+    if why.len() > 160 { why = "${why[0..160]}…" }
+    again.scatter_lost.push("$bad failed ($why), so the statement ran again over $left")
+    again
+}
+
 /// Whether fragments for `servers` name tables by their metadata files: as [[SCATTER_FILES_SETTING]] says, or with `auto` where
 /// every one of `servers` allows paths, as its endpoint in `remotes` has it.
 priv fn scatter_by_files(l: Lake, servers: Vec<str>, remotes: Vec<RemoteEndpoint>) -> bool {
@@ -461,10 +489,22 @@ priv fn may_give_rows(t: tabular.Table, e: tabular.Entry, scans: Vec<Vec<tabular
 
 /// `remotes` with a live endpoint for each of `servers` too, which statements don't name. A name that no attached server has
 /// is an error, not a quiet single-server run.
-priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, servers: Vec<str>, mut lake: Lake, pool: objstore.Pool, workers: u64) needs { objstore.Host } fails { Error } {
-    for name in servers {
+/// One that can't be reached is left out of `stmt`'s servers, as [[without_server]] leaves out one that fails later.
+priv fn with_scatter_endpoints(mut remotes: Vec<RemoteEndpoint>, mut stmt: Statement, mut lake: Lake, pool: objstore.Pool, workers: u64) needs { objstore.Host } fails { Error } {
+    for name in stmt.scatter.clone() {
         if remotes.any(|ep: RemoteEndpoint| -> bool { std.text.eq_ignore_ascii_case(ep.mount, name) }) { continue }
         let .Some(k) = lake.mount_called(name) else { fail said("$SCATTER_SETTING names $name, which isn't an attached iceblood server") }
-        remotes.push(ensure_remote_endpoint(mut lake, k, pool, workers)?)
+        match try ensure_remote_endpoint(mut lake, k, pool, workers) {
+            .Ok(ep) => remotes.push(move ep),
+            .Err(e) => {
+                if pool.stopped() { fail e.clone() }
+                stmt.scatter = [x.clone() for x in stmt.scatter if x != name]
+                let left: str = if stmt.scatter.len() < 2 { "this server alone" } else { std.text.join(stmt.scatter, ", ") }
+                let why: str = reason(e)
+                if why.len() > 160 { why = "${why[0..160]}…" }
+                stmt.scatter_lost.push("$name can't be reached ($why), so the statement runs over $left")
+            }
+        }
     }
+    if stmt.scatter.len() < 2 { stmt.scatter = [] }
 }

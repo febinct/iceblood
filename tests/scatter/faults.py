@@ -170,22 +170,26 @@ def main():
     each('one node slow', exact=True)
     knobs(nodes[1].store, latency_us=0, jitter_us=0)
 
+    # A node that fails is left out, and the query runs again over the others: the same answer.
     knobs(nodes[1].store, fail_every=3)
-    each('one node: every third read 503')
+    each('one node: every third read 503', exact=True)
     knobs(nodes[1].store, fail_every=1)
-    each('one node: every read 503')
+    each('one node: every read 503', exact=True)
     knobs(nodes[1].store, fail_every=0)
     each('storage healthy again', exact=True)
 
     nodes[2].kill()
-    each('a node down')
+    each('a node down', exact=True)
+    _, plan, _, _ = cli(coord_store, 'EXPLAIN ANALYZE ' + QUERIES[0], init)
+    check('a node down: the plan says so, and runs over the others', re.search(r'scatter: n3 (failed|can.t be reached) .* over n1, n2', plan) is not None and 'REMOTE n3' not in plan,
+          [l for l in plan.splitlines() if l.startswith('scatter: ')] or plan[-400:])
     nodes[2].start()
     each('the node back', exact=True)
 
     # A node that goes away while its fragment runs: slow storage keeps the fragment going for a while.
     knobs(nodes[2].store, latency_us=1500000)
     q = QUERIES[0]
-    right_or_failed(f'a node killed mid-query | {q[:60]}', during(coord_store, q, init, [nodes[2].store], nodes[2].kill), want[q])
+    right_or_failed(f'a node killed mid-query | {q[:60]}', during(coord_store, q, init, [nodes[2].store], nodes[2].kill), want[q], exact=True)
     knobs(nodes[2].store, latency_us=0)
     nodes[2].start()
     each('after the kill, the node back', exact=True)

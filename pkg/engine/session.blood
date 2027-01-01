@@ -760,7 +760,7 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     opt_stmt.scatter = scatter_servers(lake)
     if opt_stmt.scatter.len() > 0 { opt_stmt.scatter_paths = [scatter_path(t, lake) for t in tables] }
     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, opt.workers)?
-    if opt_stmt.scatter.len() > 0 { with_scatter_endpoints(mut remotes, opt_stmt.scatter, mut lake, pool, opt.workers)? }
+    if opt_stmt.scatter.len() > 0 { with_scatter_endpoints(mut remotes, mut opt_stmt, mut lake, pool, opt.workers)? }
     if opt_stmt.scatter.len() > 0 && scatter_by_files(lake, opt_stmt.scatter, remotes) { opt_stmt.scatter_files = scatter_metadata_files(tables, pool) }
     let p = Prepared { statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), elements_on: opt.takes(.EarlyGroups) && opt.takes(.Share), remotes: move remotes, matviews: move matviews }
     pool.trace.end(better)
@@ -1097,7 +1097,15 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, join_meta: Option<Box<Jo
             let (t, ids) = move x
             Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order, regclasses: s.regclasses.clone() }
         }
-        .Err(e) => { fail located("", e) }
+        .Err(e) => {
+            // A server that failed is left out, and the statement runs again over the others: nothing of the failed run is kept.
+            if s.scatter.len() > 0 && failed_server(e, s.scatter) is .Some(bad) && may_run_again(outlet, flow) {
+                let again: Statement = without_server(s, bad, e)
+                let fresh: Vec<TableStats> = read_stats(again, tables, pool, opt.takes(.Counts)) catch { x => fail located("", x) }
+                return run_bound(again, tables, join_meta, remotes, mut cache, move fresh, from, pool, opt, memory, dir, whole, measure, run, outlet, flow, bucket_rows, max_result)?
+            }
+            fail located("", e)
+        }
     }
 }
 
@@ -1168,6 +1176,7 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
         }
         plan = reextract_after_params(plan, r.columns, r.tables, r.shared)
     }
+    for l in s.scatter_lost { r.notes.push("scatter: $l") }
     if s.scatter.len() > 0 {
         r.scatter_files = s.scatter_files.clone()
         plan = scattered(mut r, plan, s.scatter, s.scatter_paths)
