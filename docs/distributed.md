@@ -79,7 +79,14 @@ aggregate of `count`, `sum`, `min` and `max` right over a scan of a local Iceber
 
 Each server applies its files' deletes, and reads only them: a filter on `filename` drops other files before their footers
 are read (upstream #1941). A commit after planning stays unseen, by the pinned snapshot. A name in `scatter_servers` that
-isn't attached is an error. Shapes not handled stay as they are: `avg`, `DISTINCT`, filters of aggregates, grouping sets,
+isn't attached is an error.
+
+With `SET scatter_metadata_files = true`, a fragment instead names each table by the metadata file the coordinator planned
+with, `FROM '…/metadata/v25.metadata.json' AS q`, where that file's newest snapshot is the planned one. Nothing is pinned, and
+a node that keeps what it cached (`validate_external_file_cache = 'NO_VALIDATION'`, or for 5 minutes for UUID-named files,
+upstream #1830) reads it without a round trip to the store: the coordinator has just made one. Nodes must run with
+`--allow-paths`; catalog tables whose storage credentials come with the table, and local tables, keep their names. Warm,
+3 nodes, 15 ms store: geometric mean 1.49x to 1.83x, top-N 0.75x to 1.35x. Shapes not handled stay as they are: `avg`, `DISTINCT`, filters of aggregates, grouping sets,
 decimal sums over 18 digits, aggregates not right over a scan.
 
 `tests/scatter/run.py` starts three nodes on one warehouse with a 9-file table with deletes and an update, and checks 12
