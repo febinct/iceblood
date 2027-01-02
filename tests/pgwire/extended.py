@@ -4,6 +4,7 @@ import struct
 import sys
 
 from wire import (
+    OID_INT2,
     OID_INT4,
     OID_INT8,
     OID_TEXT,
@@ -37,6 +38,30 @@ def run(binary: str):
         with srv.connect() as c:
             c.query("CREATE OR REPLACE TABLE t_ext (id INT, val VARCHAR)")
             c.query("INSERT INTO t_ext VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e')")
+
+            # UINT8 is eight bits. An explicit parameter OID takes precedence over cast inference.
+            c.sendall(
+                make_parse("widths", "SELECT $1::UINT8, $2::UINT8", [0, OID_INT8])
+                + make_describe(b"S", "widths")
+                + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert tags_of(msgs) == [b"1", b"t", b"T", b"Z"], msgs
+            assert parse_param_description(msgs[1][1]) == [OID_INT2, OID_INT8]
+            assert [f["type_oid"] for f in parse_row_description(msgs[2][1])] == [OID_INT2, OID_INT2]
+
+            # The largest UINT128 has 39 digits, more than a numeric parameter can hold.
+            most = str(2**128 - 1).encode()
+            c.sendall(
+                make_parse("vast", "SELECT $1::UINT128")
+                + make_describe(b"S", "vast")
+                + make_bind("", "vast", params=[most])
+                + make_execute("")
+                + make_sync()
+            )
+            msgs = c.read_until_rfq()
+            assert parse_param_description(msgs[1][1]) == [OID_TEXT]
+            assert [parse_data_row(b) for t, b in msgs if t == b"D"] == [[most]], msgs
 
             # 1. Empty / whitespace / comment-only SQL in Extended Query (named & unnamed)
             for idx, empty_sql in enumerate(["", "   \n\t ", "-- only comment", "/* outer /* inner */ done */"]):
@@ -302,6 +327,37 @@ def run(binary: str):
             msgs = c.read_until_rfq()
             assert tags_of(msgs) == [b"Z"] and msgs[0][1] == b"I", f"expected clean ReadyForQuery('I') after Sync, got {msgs}"
             print("[OK] Extended: Flush delivers ErrorResponse before Sync during error skip")
+
+            # 14. The rows of a prepared statement have the columns that it was described with, or don't come. Drivers don't ask again.
+            c.query("CREATE OR REPLACE TABLE t_alt (id INT, old INT, new INT)")
+            c.query("INSERT INTO t_alt VALUES (1, 10, 100)")
+            changes = [
+                ["RENAME COLUMN old TO x", "RENAME COLUMN new TO old", "RENAME COLUMN x TO new"],
+                ["ADD COLUMN more INT"],
+                ["DROP COLUMN more"],
+                ["ALTER COLUMN new TYPE BIGINT"],
+            ]
+            for n, steps in enumerate(changes):
+                c.sendall(make_parse(f"alt_{n}", "SELECT * FROM t_alt") + make_describe(b"S", f"alt_{n}") + make_sync())
+                assert errors_of(c.read_until_rfq()) == []
+                again = make_bind("", f"alt_{n}") + make_execute("", 0) + make_sync()
+                c.sendall(again)
+                assert tags_of(c.read_until_rfq()) == [b"2", b"D", b"C", b"Z"]
+                for step in steps:
+                    assert errors_of(c.query(f"ALTER TABLE t_alt {step}")) == []
+                c.sendall(again)
+                msgs = c.read_until_rfq()
+                assert tags_of(msgs) == [b"2", b"E", b"Z"], f"{steps}: {msgs}"
+                # asyncpg looks for the message and pgjdbc for the routine before they prepare it again.
+                e = errors_of(msgs)[0]
+                assert (e["C"], e["M"], e.get("R")) == ("0A000", "cached plan must not change result type", "RevalidateCachedQuery")
+            # A change that returns rows isn't called failed after it was done.
+            c.sendall(make_parse("alt_ins", "INSERT INTO t_alt (id) VALUES (2) RETURNING *") + make_describe(b"S", "alt_ins") + make_sync())
+            assert errors_of(c.read_until_rfq()) == []
+            c.query("ALTER TABLE t_alt ADD COLUMN more INT")
+            c.sendall(make_bind("", "alt_ins") + make_execute("", 0) + make_sync())
+            assert tags_of(c.read_until_rfq()) == [b"2", b"D", b"C", b"Z"]
+            print("[OK] Extended: a prepared SELECT whose columns an ALTER TABLE changed fails with 0A000")
 
     print("extended.py: ALL PASSED")
 

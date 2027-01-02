@@ -1264,11 +1264,26 @@ priv const LATER: str = "\0by name"
 
 /// The format that a file's name stands for, which is CSV for what isn't known, as in DuckDB.
 pub fn format_named(file: str) -> str {
-    let s: str = std.text.lower(file.split("?")[0])
-    for x in [".gz", ".zst"] { if s.ends_with(x) { s = s[0..s.len() - x.len()].clone() } }
+    let s: str = unpacked_name(file)
     for x in [".json", ".jsonl", ".ndjson"] { if s.ends_with(x) { return "json" } }
     for x in ["geojson", "geojsonl"] { if s.ends_with(".$x") { return x.clone() } }
+    if s.ends_with(".arrows") { return "arrows" }
+    for x in [".arrow", ".feather", ".ipc"] { if s.ends_with(x) { return "arrow" } }
     if s.ends_with(".parquet") { "parquet" } else { "csv" }
+}
+
+/// The ending of a file's name that stands for a format which `COPY` neither writes nor reads, such as `.orc`.
+pub fn unwritten_ending(file: str) -> Option<str> {
+    let s: str = unpacked_name(file)
+    for x in [".orc", ".avro", ".xlsx", ".xls", ".xml"] { if s.ends_with(x) { return .Some(x.clone()) } }
+    .None
+}
+
+/// A file's name in lower case, without the ending of a compressed file.
+priv fn unpacked_name(file: str) -> str {
+    let s: str = std.text.lower(file.split("?")[0])
+    for x in [".gz", ".zst"] { if s.ends_with(x) { s = s[0..s.len() - x.len()].clone() } }
+    s
 }
 
 /// `COPY .. FROM` is an `INSERT`.
@@ -1277,6 +1292,7 @@ pub fn Parser.copy_from(mut p: Parser, name: Vec<str>, columns: Vec<str>) -> Sta
     let (file, open) = p.file_or_parameter()?
     let format: str = if open is .Some(_) { "" } else { format_named(file) }
     let options: Vec<CopyOption> = p.copy_options()?
+    if open is .None && !options.any(|o: CopyOption| -> bool { o.name == "format" }) { check_read(file, at)? }
     for o in options {
         if o.name != "format" { continue }
         if o.values.len() != 1 { fail SyntaxError { at: o.at, what: "FORMAT takes one value, csv, json or parquet" } }
@@ -1292,7 +1308,7 @@ pub fn Parser.copy_from(mut p: Parser, name: Vec<str>, columns: Vec<str>) -> Sta
         format = "json"
         if !options.any(|o: CopyOption| -> bool { o.name == "geojson" }) { named.push(("geojson", Expr.Bool(true))) }
     }
-    if format is "csv" | "json" || format == LATER { named.push((TABLE_COLUMNS.clone(), Expr.Null)) } else if format != "parquet" { fail SyntaxError { at: at, what: "COPY FROM has the formats csv, json and parquet, not $format" } }
+    if format is "csv" | "json" || format == LATER { named.push((TABLE_COLUMNS.clone(), Expr.Null)) } else if format != "parquet" { fail unread_format(format, at) }
     for o in options {
         if o.name == "format" { continue }
         // Each file says it itself.
@@ -1304,6 +1320,13 @@ pub fn Parser.copy_from(mut p: Parser, name: Vec<str>, columns: Vec<str>) -> Sta
     }
     let rows: TableRef = TableRef.Function { name: "read_$format", args: [open ?? Expr.Text { value: file }], named: move named, alias: "", columns: [], at: at }
     Statement.Insert { name: name.clone(), columns: columns.clone(), by_name: false, query: [select_from([everything()], [rows], [])], from_copy: true }
+}
+
+pub fn unread_format(format: str, at: u64) -> SyntaxError { SyntaxError { at: at, what: "COPY FROM has the formats csv, json and parquet, not $format" } }
+
+/// Fails if the name of `file`, which has to say its format, stands for one that `COPY` doesn't read. As CSV it would give wrong rows, or none.
+pub fn check_read(file: str, at: u64) fails { SyntaxError } {
+    if unwritten_ending(file) is .Some(x) { fail SyntaxError { at: at, what: "COPY FROM doesn't read $x files, only CSV, JSON and Parquet. With FORMAT csv it reads CSV under any name" } }
 }
 
 /// The value of an option as the functions that read files take it.

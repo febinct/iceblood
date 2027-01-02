@@ -94,10 +94,36 @@ pub fn Model.ready(mut m: Model) {
 pub fn Metric.prepare(m: Metric, dims: u64, mut xs: Vec<f32>) {
     if m != .Angle { return }
     for i in 0..xs.len() / dims {
-        let len: f32 = dot_f32(xs[i * dims..(i + 1) * dims], xs[i * dims..(i + 1) * dims]).sqrt()
-        if len > 0.0 { scale(mut xs.slice_mut(i * dims, (i + 1) * dims), 1.0f32 / len) }
+        let (from, to): (u64, u64) = (i * dims, (i + 1) * dims)
+        let square: f32 = dot_f32(xs[from..to], xs[from..to])
+        if !(square >= LEAST_SQUARE && square < MOST_SQUARE) {
+            // Squares of numbers as small or large may be past the ends of a float, where the angle is still one.
+            let most: f32 = 0.0
+            for x in xs[from..to] { most = std.num.max(most, x.abs()) }
+            if !(most > 0.0 && most < std.f32.INFINITY) { continue }
+            for k in from..to { xs[k] = xs[k] / most }
+            square = dot_f32(xs[from..to], xs[from..to])
+        }
+        scale(mut xs.slice_mut(from, to), 1.0f32 / square.sqrt())
     }
 }
+
+/// Between these the square of a vector's length is exact enough.
+priv const LEAST_SQUARE: f32 = 1.0e-30
+priv const MOST_SQUARE: f32 = 1.0e30
+
+/// Leaves out the vectors of `xs` that are all zeros, unless there are no others. For angles and products they say nothing of where the others
+/// lie, and a cluster of their own would take in all that are near none.
+pub fn without_zeros(move xs: Vec<f32>, dims: u64) -> Vec<f32> requires dims > 0 {
+    let out: Vec<f32> = Vec.with_capacity(xs.len())
+    for i in 0..xs.len() / dims {
+        if is_zero(xs[i * dims..(i + 1) * dims]) { continue }
+        for x in xs[i * dims..(i + 1) * dims] { out.push(x) }
+    }
+    if out.len() == 0 { move xs } else { move out }
+}
+
+priv fn is_zero(x: [f32]) -> bool { !x.any(|v: f32| -> bool { v != 0.0 }) }
 
 priv fn scale(mut xs: [f32], by: f32) { for x in mut xs { x = x * by } }
 
@@ -147,7 +173,9 @@ priv fn encode_row(mut b: Builder, m: Model, x: [f32], row: u32, k: u32, mut off
     let c: u64 = k.to_u64()
     less(x, m.centroids.at(c), mut off.slice_mut(0, d))
     m.rotation.turn(off, mut turned)
-    b.factors.push(encode(turned, m.turned[c * wide..(c + 1) * wide], mut b.codes))
+    let f: Factors = encode(turned, m.turned[c * wide..(c + 1) * wide], mut b.codes)
+    // Without an angle it is near nothing, but it would be estimated to be nearer than any at a right angle.
+    b.factors.push(if m.metric == .Angle && is_zero(x) { Factors { times: 0.0, add: std.f32.INFINITY } } else { f })
     b.lists.push(k)
     b.rows.push(row)
 }
@@ -328,14 +356,14 @@ pub fn Part.is_current(_p: Part) -> bool { true }
 /// Whether the part can find the vectors nearest to `q`.
 pub fn Part.answers(p: Part, q: Query) -> bool { p.model.centroids.dims == q.n && p.model.metric == q.metric.for_index() }
 
-/// Whether every number of the query is one and not all are 0. From the others nothing is near.
+/// Whether every number of the query is one and its length isn't 0, nor so small or large that floats lose it. From the others nothing is near.
 pub fn Query.has_length(q: Query) -> bool {
     let sum: f64 = 0.0
     for i in 0..q.n {
         let x: f64 = std.f64.from_bits(std.bytes.load_u64_le(q.vals, i * 8))
         sum += x * x
     }
-    sum > 0.0 && sum < 1.0e30
+    sum > 1.0e-30 && sum < 1.0e30
 }
 
 /// Whether a vector can go in a cluster: its numbers are all numbers, and none so large that squares overflow.
@@ -343,6 +371,25 @@ pub fn is_usable(x: [f32]) -> bool { dot_f32(x, x) < 1.0e30 }
 
 /// How many bytes all lists take.
 pub fn Part.lists_end(p: Part) -> u64 { p.starts[p.starts.len() - 1] }
+
+/// How many rows all lists have, those in two of them twice. Rows without a vector and those in [[Part.odd]] are in none.
+pub fn Part.entries(p: Part) -> u64 { p.counts.fold(0u64, |n: u64, c: u64| -> u64 { n + c }) }
+
+/// Whether `b` is what a part has for a row whose vector it doesn't: zeros, which are no checksum of zeros.
+pub fn is_unstored(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+/// Whether no list has `row` because of its vector.
+pub fn Part.is_odd(p: Part, row: u32) -> bool {
+    let (lo, hi): (u64, u64) = (0, p.odd.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if p.odd[mid] < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo < p.odd.len() && p.odd[lo] == row
+}
 
 /// Where the vector of `row` is, if the part has them.
 pub fn Part.vector_span(p: Part, row: u32) -> Option<Span> {
@@ -462,7 +509,7 @@ pub fn Search.look(mut s: Search, p: Part, i: u64, bytes: [u8], marks: Option<Ma
         let t: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, times + r * 4))
         let sum: f32 = s.lookup.sum(b[r * size..(r + 1) * size])
         let far: f32 = if ip { score - 0.5 * t * sum } else { score + std.f32.from_bits(std.bytes.load_u32_le(b, add + r * 4)) - t * sum }
-        if s.best.len() == s.most && !(far < s.best[0].far) { continue }
+        if !(far < std.f32.INFINITY) || s.best.len() == s.most && !(far < s.best[0].far) { continue }
         let row: u32 = std.bytes.load_u32_le(b, rows + r * 4)
         if row.to_u64() >= p.rows { fail Damaged { what: "a row's number" } }
         s.keep(Estimate { far: far, error: t * s.away[k.to_u64()], row: row })
@@ -503,23 +550,31 @@ priv fn swap(mut xs: Vec<Estimate>, i: u64, k: u64) {
 @derive(Copy)
 pub struct Candidate { pub far: f32, pub low: f32, pub high: f32, pub row: u32 }
 
-/// The rows found, the best estimate first and each once. Where a row has two estimates, both bounds hold.
+/// Takes another estimate `e` of the same distance into the bounds: around the mean of both, weighted by how exact they are. That holds as
+/// often as the bounds of one do. That the bounds of both hold is less likely, and would rule out more of the nearest rows.
+priv fn Candidate.also(mut c: Candidate, e: Estimate) {
+    let (mean, error): (f32, f32) = (0.5 * (c.low + c.high), 0.5 * (c.high - c.low))
+    let (a, b): (f32, f32) = (error * error, e.error * e.error)
+    if !(a + b > 0.0) { return }
+    let both: f32 = (mean * b + e.far * a) / (a + b)
+    let left: f32 = (a * b / (a + b)).sqrt()
+    c.low = both - left
+    c.high = both + left
+}
+
+/// The rows found, the best estimate first and each once.
 pub fn Search.found(s: Search) -> Vec<Candidate> {
     let all: Vec<Estimate> = s.best.clone()
     all.sort_by { (a: Estimate, b: Estimate) -> Ordering => ordered(a.far).cmp(ordered(b.far)) }
     let out: Vec<Candidate> = []
     let seen: Map<u32, u64> = Map.new()
     for e in all {
-        let (low, high): (f32, f32) = (e.far - e.error, e.far + e.error)
         if seen.lookup(e.row) is .Some(i) {
-            if i < out.len() {
-                out[i].low = std.num.max(out[i].low, low)
-                out[i].high = std.num.min(out[i].high, high)
-            }
+            if i < out.len() { out[i].also(e) }
             continue
         }
         seen.insert(e.row, out.len())
-        if out.len() * 2 < s.most { out.push(Candidate { far: e.far, low: low, high: high, row: e.row }) }
+        if out.len() * 2 < s.most { out.push(Candidate { far: e.far, low: e.far - e.error, high: e.far + e.error, row: e.row }) }
     }
     out
 }
@@ -533,4 +588,24 @@ pub fn worth_ranking(found: [Candidate], k: u64, least: u64) -> Vec<u64> {
     highs.sort()
     let bar: i64 = highs[k - 1]
     [i for i in 0..found.len() if i < least || ordered(found[i].low) <= bar]
+}
+
+/// How much lower a bound is taken where the distance to compare with is exact, as a share of its error: at 2 deviations instead of
+/// 1.5. A row with two estimates has the tighter bounds of both, and one of those is off more often.
+priv const LOOSER: f32 = 0.3333
+
+/// Which of `found` beside those numbered `had`, which ascend, can be nearer than `bar` by their lower bounds.
+pub fn within(found: [Candidate], had: Vec<u64>, bar: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..found.len() {
+        if next < had.len() && had[next] == i { next += 1; continue }
+        if found[i].low - 0.5 * (found[i].high - found[i].low).abs() * LOOSER <= bar { out.push(i) }
+    }
+    out
+}
+
+/// The distance `far` by this metric as [[Candidate]]s have it: squared between points, also of vectors made as long as 1 for an angle.
+pub fn Metric.ranked(m: Metric, far: f64) -> f32 {
+    match m { .Line => (far * far).to_f32(), .Angle => (2.0 * far).to_f32(), .Cosine => (2.0 - 2.0 * far).to_f32(), .Dot => (0.0 - far).to_f32(), .NegDot => far.to_f32() }
 }

@@ -17,6 +17,8 @@ pub struct RemoteTable {
     pub enums: Vec<Vec<str>>,
     /// Row count from `Iceblood-Estimated-Rows`, if provided by the server.
     pub estimated_rows: Option<u64> = .None,
+    /// Metadata if this table belongs to an attached ADBC database or `adbc_query`.
+    pub adbc: Option<AdbcTableMeta> = .None,
 }
 
 /// A table the query names, as the catalog knows it.
@@ -45,6 +47,8 @@ pub struct TableInfo {
     pub remote: Option<RemoteTable> = .None,
     /// Metadata if this table is a transactional upload (`iceblood_upload('NAME')`).
     pub upload: Option<UploadTable> = .None,
+    /// Metadata if this table is a row-producing table source (`read_<name>(...)`).
+    pub row_source: Option<Box<RowSourceTable>> = .None,
     /// None or one: what it stands for, if it is a view. `table` is empty then.
     pub view: Vec<ViewInfo> = [],
     /// None or one: its rows, if they are here already.
@@ -143,6 +147,8 @@ priv struct ScopeColumn {
     priv inside: bool = false,
     /// The type of a column that can't be read, whose `id` means nothing.
     priv unread: str = "",
+    /// Optional suggestion shown when an unread column is selected (e.g. casting in `adbc_query`).
+    priv unread_hint: str = "",
     /// The table function whose alias became its name, which it answers to as well.
     priv also: str = "",
     /// The catalog and the schema of the table, if it is one and has no alias. `path_fits` compares them.
@@ -294,6 +300,7 @@ priv struct Calls {
 }
 
 priv struct Binder {
+    priv extensions: Vec<extension.Function>,
     priv tables: Vec<TableInfo>,
     priv columns: Vec<ColumnInfo>,
     /// Innermost last.
@@ -331,12 +338,16 @@ priv struct Binder {
     priv bases: Map<u64, (u64, u64)> = Map.new(),
     /// The columns of intervals between two moments, see [[is_gap]].
     priv gaps: Set<u64> = Set.new(),
+    /// The columns of BM25 scores, see [[is_score]].
+    priv scores: Set<u64> = Set.new(),
     /// When the statement started, in microseconds since 1970.
     priv now: i64 = 0,
     /// Where the seeds of random calls come from.
     priv luck: exec.Luck = exec.Luck.seeded(0),
     /// Whether a `SETSEED` chose it.
     priv sown: bool = false,
+    /// Whether there is a SETVAL.
+    priv sets: bool = false,
     /// Whether binding evaluated `current_user` or `iceblood_principal_*`.
     priv used_caller: bool = false,
     /// The seeds of this SELECT's own, by where they are in the text: an alias in `GROUP BY` stands for the same call.
@@ -386,6 +397,7 @@ priv fn base_of(b: Binder, id: u64) -> Option<(u64, u64)> { b.bases.lookup(id) }
 priv fn passed_on(mut b: Binder, from: u64, to: u64) {
     if base_of(b, from) is .Some(at) { b.bases.insert(to, at) }
     if b.gaps.contains(from) { let _ = b.gaps.insert(to) }
+    if b.scores.contains(from) { let _ = b.scores.insert(to) }
 }
 
 priv fn col(b: Binder, id: u64) -> exec.Ex { exec.Ex.col(id, b.columns[id].typ) }
@@ -396,21 +408,21 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters. `now` is the time in
 /// microseconds since 1970.
-pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None) -> Statement fails { exec.Error } {
+pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, extensions: Vec<extension.Function> = []) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = tables.clone()
-    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, false)?
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, false, extensions)?
 }
 
 /// Like [[bind]], for internal engine callers that pass session flags such as `pg_wire`.
-priv fn bind_for(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false) -> Statement fails { exec.Error } {
+priv fn bind_for(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false, extensions: Vec<extension.Function> = []) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = tables.clone()
-    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, pg_wire)?
+    bind_with_tables(q, mut owned, values, pivots, now, luck, clocks, caller, pl_vars, pl_params, regclasses, pg_wire, extensions)?
 }
 
 /// Like [[bind]], borrowing `tables` in place without cloning them.
-priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false) -> Statement fails { exec.Error } {
+priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<exec.Ex>, pivots: Vec<(u64, Vec<str>)> = [], now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), clocks: bool = false, caller: Option<auth.SecurityContext> = .None, pl_vars: Vec<PlBinding> = [], pl_params: Vec<PlValue> = [], regclasses: Option<str> = .None, pg_wire: bool = false, extensions: Vec<extension.Function> = []) -> Statement fails { exec.Error } {
     let owned: Vec<TableInfo> = std.mem.take(mut tables)
-    let b: Binder = new_binder_owned(move owned, values, now, luck, pivots)
+    let b: Binder = new_binder_owned(move owned, values, now, luck, pivots, extensions)
     b.clocks = clocks
     b.caller = caller.clone()
     b.pl_vars = pl_vars.clone()
@@ -431,13 +443,13 @@ priv fn bind_with_tables(q: sql.Query, mut tables: Vec<TableInfo>, values: Vec<e
     res
 }
 
-priv fn new_binder(tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), pivots: Vec<(u64, Vec<str>)> = []) -> Binder {
-    new_binder_owned(tables.clone(), values, now, luck, pivots)
+priv fn new_binder(tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), pivots: Vec<(u64, Vec<str>)> = [], extensions: Vec<extension.Function> = []) -> Binder {
+    new_binder_owned(tables.clone(), values, now, luck, pivots, extensions)
 }
 
-priv fn new_binder_owned(move tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), pivots: Vec<(u64, Vec<str>)> = []) -> Binder {
+priv fn new_binder_owned(move tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0), pivots: Vec<(u64, Vec<str>)> = [], extensions: Vec<extension.Function> = []) -> Binder {
     let shapes: Vec<Vec<tabular.Part>> = lent_shapes(tables)
-    Binder { tables: move tables, columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [], before: .One, loose: false, values: values.clone(), now: now, luck: luck, pivots: pivots.clone(), shapes: move shapes }
+    Binder { extensions: extensions.clone(), tables: move tables, columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [], before: .One, loose: false, values: values.clone(), now: now, luck: luck, pivots: pivots.clone(), shapes: move shapes }
 }
 
 /// The statement that `plan` makes, with everything it needs from `b`.
@@ -460,7 +472,7 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
     // Those that are given as text are text by now.
     let types: Vec<exec.Type> = [if ids[i] == output[i].id { kinds[i] } else { columns[ids[i]].typ } for i in 0..ids.len()]
     for c in mut columns { c.typ = erased_type(c.typ, plain_shapes) }
-    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown, regclasses: b.regclasses.clone() ?? "", used_caller: b.used_caller }
+    let s = Statement { plan: erased(top, plain_shapes), output: move ids, names: move names, columns: move columns, shared: move shared, params: move params, shapes: std.mem.take(mut b.shapes), types: move types, kinds: move kinds, collations: move collations, declared: move declared, said: move said, luck: b.luck, sown: b.sown, sets: b.sets, regclasses: b.regclasses.clone() ?? "", used_caller: b.used_caller }
     check_deep(s)?
     s
 }
@@ -907,7 +919,7 @@ priv fn by_shape(mut b: Binder, cells: Vec<exec.Ex>, t: exec.Type, mut ids: Vec<
         if k + 1 < shapes.len() { args.push(compare(.Eq, exec.Ex.col(n, .Int), exec.Ex.int(k.to_i64()))?) }
         args.push(shapes[k].clone())
     }
-    exec.Ex { op: .Case, typ: t, args: when_chosen(args) }
+    exec.Ex { op: .Case, typ: t, args: move args }
 }
 
 /// Cells of a `VALUES` column as few expressions over columns that hold what differs.
@@ -1037,7 +1049,7 @@ priv fn rows_of_set(mut b: Binder, op: sql.SetOp, all: bool, l: Plan, lo: Vec<Ou
         ri.push((new_column(mut b, name, t), in_session(b, cast(move y, t)?)?))
         let id: u64 = new_column(mut b, name, t)
         // The rows of both sides are a table's only if both have the same column of it.
-        if base_of(b, lo[i].id) is .Some(at) && base_of(b, ro[i].id) == .Some(at) { passed_on(mut b, lo[i].id, id) }
+        if base_of(b, lo[i].id) is .Some(at) && base_of(b, ro[i].id) == .Some(at) || b.scores.contains(lo[i].id) && b.scores.contains(ro[i].id) { passed_on(mut b, lo[i].id, id) }
         ids.push(id)
         out.push(Output { id: id, name: move name })
     }
@@ -1270,13 +1282,15 @@ priv fn bind_again(mut b: Binder, path: Vec<str>, alias: str, columns: Vec<str>,
             if ctes[k].again.len() == 0 { return .None }
             // It knows neither the names that come after it nor the tables beside the place it goes to.
             let c: sql.Cte = ctes[k].again[0].clone()
-            let top: u64 = b.scopes.len() - 1
-            let mine: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, [])
+            // Hide every scope inside the definition, including intervening aliases.
+            // Keep their places so the outer aggregates' scope numbers still agree.
+            let n: u64 = b.scopes.len()
+            let inner: Vec<Scope> = [std.mem.replace<Scope>(mut b.scopes[j], empty_scope()) for j in at + 1..n]
             b.scopes[at].ctes.truncate(k)
             let made: Result<(Plan, Vec<Output>), exec.Error> = try { if reads_itself(c) { recursion(mut b, c)? } else { named_rows(mut b, c)? } }
-            b.scopes.truncate(top + 1)
+            b.scopes.truncate(at + 1)
             b.scopes[at].ctes = move ctes
-            b.scopes[top].columns = move mine
+            b.scopes.append_move(move inner)
             let (plan, out) = made?
             add_columns(mut b, if alias.len() > 0 { alias } else { path[0] }, out, columns)?
             return .Some(numbered_or_not(mut b, plan, alone))
@@ -1326,6 +1340,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
             let p: Plan = bind_table_ref(mut b, source)?
             sampled(mut b, p, sample, [source.clone()], first)?
         }
+        .Function { name, .. } if extension_table(b.extensions, name) => bind_extension_table(mut b, t)?,
         .Function { name, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: call_path(at, innermost(b)), alias: if alias.len() > 0 { alias.clone() } else { name.clone() }, columns: columns.clone(), at: at })?,
         .Past { path, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: past_path(at, innermost(b)), alias: called(path, alias), columns: columns.clone(), at: at })?,
         .Table { path, alias, columns, at } => {
@@ -1380,6 +1395,17 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     let fields: Vec<u64> = []
                     for i in 0..rt_copy.types.len() {
                         let fname: str = b.tables[k].table.fields[i].name.clone()
+                        if rt_copy.adbc is .Some(am) && i < am.unsupported.len() && am.unsupported[i].len() > 0 {
+                            others.push(ScopeColumn {
+                                table: name.clone(),
+                                name: move fname,
+                                id: 0,
+                                merged: false,
+                                unread: am.unsupported[i].clone(),
+                                unread_hint: "cast it in adbc_query('${rt_copy.mount}', ...)",
+                            })
+                            continue
+                        }
                         let ct: exec.Type = match rt_copy.types[i] {
                             .Nested(si) => .Nested(shape_map[si.to_u64()]),
                             .Enum(ei) => .Enum(enum_map[ei.to_u64()]),
@@ -1389,6 +1415,9 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                         ids.push(id)
                         fields.push(i)
                         made.push(Output { id: id, name: move fname })
+                    }
+                    for c in others {
+                        if columns.len() > 0 && !c.inside { fail wrong("$name can't have its columns renamed, as ${c.name} has the type ${c.unread}, which can't be read yet${if c.unread_hint.len() > 0 { "; ${c.unread_hint}" } else { "" }}") }
                     }
                     plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] }
                 } else if b.tables[k].upload is .Some(ut) {
@@ -1410,6 +1439,27 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                         let ct: exec.Type = match ut_copy.types[i] {
                             .Nested(si) => .Nested(shape_map[si.to_u64()]),
                             .Enum(ei) => .Enum(enum_map[ei.to_u64()]),
+                            other => other,
+                        }
+                        let id: u64 = new_column(mut b, fname, ct)
+                        ids.push(id)
+                        fields.push(i)
+                        made.push(Output { id: id, name: move fname })
+                    }
+                    plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] }
+                } else if b.tables[k].row_source is .Some(rs) {
+                    let rs_copy: RowSourceTable = rs.view().to_owned()
+                    let shape_map: Vec<u32> = []
+                    for sh in rs_copy.shapes {
+                        let mapped: exec.Type = shape_of(mut b, sh, 0)
+                        shape_map.push(if mapped is .Nested(idx) { idx } else { 0 })
+                    }
+                    let ids: Vec<u64> = []
+                    let fields: Vec<u64> = []
+                    for i in 0..rs_copy.types.len() {
+                        let fname: str = b.tables[k].table.fields[i].name.clone()
+                        let ct: exec.Type = match rs_copy.types[i] {
+                            .Nested(si) => .Nested(shape_map[si.to_u64()]),
                             other => other,
                         }
                         let id: u64 = new_column(mut b, fname, ct)
@@ -2064,7 +2114,10 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         numbered_or_not(mut b, made, kind == .Positional)
     } else { bind_table_ref(mut b, right)? }
     let other: Option<u64> = std.mem.replace<Option<u64>>(mut b.place, .None)
-    if kind == .Positional { return side_by_side(mut b, l, r, place, other)? }
+    if kind == .Positional {
+        if reads_beside(l, r).len() > 0 { fail unsupported("a query that reads the table before it in a positional join") }
+        return side_by_side(mut b, l, r, place, other)?
+    }
     let end: u64 = b.scopes[top].columns.len()
     let preds: Vec<exec.Ex> = []
     let merged: Vec<(u64, exec.Ex)> = []
@@ -2423,7 +2476,7 @@ priv fn item_sets(mut b: Binder, s: sql.Select, g: sql.GroupItem, mut keys: Vec<
 
 /// Adds the columns that `e`, of the HAVING of a `GROUP BY ALL`, reads outside of aggregates and of what is grouped by already.
 priv fn ungrouped(mut b: Binder, s: sql.Select, e: sql.Expr, mut keys: Vec<exec.Ex>, mut to: Vec<u64>) fails { exec.Error } {
-    if e is .Call { call } && (call.over.len() > 0 || is_aggregate(call)) { return }
+    if e is .Call { call } && (call.over.len() > 0 || is_aggregate(call, b.extensions)) { return }
     if e is .Column { path, .. } {
         let called: Vec<u64> = [i for i in 0..s.items.len() if path.len() == 1 && same_name(s.items[i].alias, path[0])]
         if called.len() > 0 {
@@ -2719,6 +2772,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     b.calls[b.calls.len() - 1].qualify = true
     for e in s.qualify { condition(mut b, e)?.conjuncts(mut qualify) }
     b.calls[b.calls.len() - 1].qualify = false
+    if s.found { if found_by(b, items[items.len() - 1].expr, exprs[exprs.len() - 1]) is .Some(e) { qualify.push(e.clone()) } }
     let sort: Vec<exec.Ex> = []
     for o in order { sort.push(order_expr(mut b, o.expr, items, exprs)?) }
     // What DISTINCT ON names comes after these.
@@ -2987,7 +3041,7 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
         // A column's own name, in whatever case it was asked for.
         if items[i].alias.len() == 0 && exprs[i].op == .Col && (name.starts_with("\0#") || same_name(b.columns[exprs[i].v.to_u64()].name, name)) { name = b.columns[exprs[i].v.to_u64()].name.clone() }
         let id: u64 = new_column(mut b, name, exprs[i].typ)
-        if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) }
+        if exprs[i].op == .Col { passed_on(mut b, exprs[i].v.to_u64(), id) } else if exprs[i].typ == .Interval && is_gap(b, exprs[i]) { let _ = b.gaps.insert(id) } else if is_score(b, items[i].expr, exprs[i]) { let _ = b.scores.insert(id) }
         made.push((id, exprs[i].clone()))
         out.push(Output { id: id, name: move name, known: read[i].clone() })
     }
@@ -3223,7 +3277,10 @@ priv fn expand_star(mut b: Binder, item: sql.SelectItem) -> Vec<sql.SelectItem> 
         for (k, place) in moved { if place == .Some(n) { c = s.columns[k].clone(); here = true } }
         if !here && moved.any(|m: (u64, Option<u64>)| -> bool { m.0 == n }) { continue }
         if (table.len() == 0 && c.merged) || c.inside { continue }
-        if c.unread.len() > 0 { fail wrong("${c.name} has the type ${c.unread}, which can't be read yet, so name the columns you want instead of `*`") }
+        if c.unread.len() > 0 {
+            let extra: str = if c.unread_hint.len() > 0 { "; or ${c.unread_hint}" } else { "" }
+            fail wrong("${c.name} has the type ${c.unread}, which can't be read yet, so name the columns you want instead of `*`$extra")
+        }
         // The number itself is the name, so that repeated names stay apart.
         out.push(sql.SelectItem { expr: sql.Expr.Column { path: ["\0#${c.id}"], at: 0 }, alias: c.name.clone(), text: "" })
     }

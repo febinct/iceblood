@@ -418,12 +418,12 @@ priv fn is_null_leaf(meta: parquet.FileMetaData, k: u64) -> bool {
 priv fn only_nulls(meta: parquet.FileMetaData, name: str) -> Option<bool> {
     let es: Vec<Element> = elements_of(meta.schema)
     let own: Vec<str> = names_in(meta.schema)
-    let want: str = std.text.lower(name)
+    let want: str = std.text.ascii_lower_str(name)
     let (at, path): (u64, str) = (0, "")
     loop {
         let next: Option<u64> = .None
         for i in children_of(es, at) {
-            let here: str = "$path${std.text.lower(own[i])}"
+            let here: str = "$path${std.text.ascii_lower_str(own[i])}"
             if here == want { return .Some(meta.schema[i].logical == .Null) }
             if next is .Some(_) || !want.starts_with("$here.") { continue }
             // All of a struct can be null too.
@@ -431,7 +431,7 @@ priv fn only_nulls(meta: parquet.FileMetaData, name: str) -> Option<bool> {
             if es[i].size > 1 { next = .Some(i) }
         }
         let .Some(i) = next else { return .None }
-        path = "$path${std.text.lower(own[i])}."
+        path = "$path${std.text.ascii_lower_str(own[i])}."
         at = i
     }
 }
@@ -460,12 +460,12 @@ priv fn match_loosely(meta: parquet.FileMetaData, spec: ScanSpec, mut out: Vec<O
             let es: Vec<Element> = elements_of(meta.schema)
             tops = [es[i].leaf for i in children_of(es, 0) if es[i].size == 1]
         }
-        let low: str = std.text.lower(want.name)
+        let low: str = std.text.ascii_lower_str(want.name)
         for k in 0..names.len() { if names[k] == low && meta.leaves[k].repeats == 0 && (want.inside is .None || want.inside == .Some(!tops.contains(k))) { out[c] = .Some(k); break } }
     }
 }
 
-/// The names of the leaves in lower case, each with the groups around it. Those at the top are as [[column_names]] has them.
+/// The names of the leaves in lower case, each with the groups around it. They are as [[names_in]] has them.
 priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
     let out: Vec<str> = []
     // Where the groups around the next element end, and what they start its name with.
@@ -475,7 +475,7 @@ priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
     for i in 1..meta.schema.len() {
         while around.len() > 0 && around[around.len() - 1].0 <= i { around.truncate(around.len() - 1) }
         let within: str = if around.len() > 0 { around[around.len() - 1].1.clone() } else { "" }
-        let name: str = "$within${std.text.lower(own[i])}"
+        let name: str = "$within${std.text.ascii_lower_str(own[i])}"
         if es[i].size > 1 { around.push((i + es[i].size, "$name.")) } else { out.push(move name) }
     }
     out
@@ -729,6 +729,7 @@ priv fn bounds_prove(spec: ScanSpec, c: u64, leaf: parquet.LeafColumn, min: [u8]
 /// how it ordered values may have compared strings and decimals as signed bytes. Bounds in another unit than
 /// `col` has aren't comparable either.
 priv fn bounds_usable(leaf: parquet.LeafColumn, col: Column) -> bool {
+    if leaf.unknown_order { return false }
     // Numbers without a sign are read as they are stored, see [[whole_bound]].
     if leaf.is_unsigned { return leaf.phys_type == .Int32 && col.unit == .None }
     if leaf.converts(col.unit) { return false }
@@ -1381,7 +1382,8 @@ priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, leaf: parquet.LeafColumn
     overlap_ppm(min, max, r.lo, r.hi) > 0
 }
 
-/// The bounds of the `pages` pages of a column in row group `g`, when they were read.
+/// The bounds of the `pages` pages of a column in row group `g`, when they were read. An index of another number of pages is ignored,
+/// as an offset index that disagrees with the footer is.
 priv fn column_index(
     meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, bytes: [u8], at: objstore.ReadPlan, pages: u64,
 ) -> Option<parquet.ColumnIndex> fails { parquet.Error } {
@@ -1390,7 +1392,11 @@ priv fn column_index(
     if pages == 0 || cc.column_index_length <= 0 || cc.column_index_offset <= 0 { return .None }
     let n: u64 = cc.column_index_length.to_u64()
     let .Some(p) = at.locate(cc.column_index_offset.to_u64(), n) else { return .None }
-    .Some(parquet.parse_column_index_in(bytes[p..p + n], pages, meta, g, k)?)
+    let ci: parquet.ColumnIndex = parquet.parse_column_index_in(bytes[p..p + n], pages, meta, g, k) catch {
+        parquet.Error.InvalidPage => return .None
+        _ => ?
+    }
+    .Some(move ci)
 }
 
 /// A bound of the ordering column as [[ScanOrder]] counts. Cutting text short leaves it a bound.

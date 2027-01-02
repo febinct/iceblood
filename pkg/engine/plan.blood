@@ -32,6 +32,10 @@ pub enum Plan {
     One
     /// Literal rows.
     Rows { ids: Vec<u64>, rows: Vec<Vec<exec.Ex>> }
+    /// One invocation of a native table function.
+    Extension(exec.ExtensionScan)
+    /// One native cursor per input row. With `keep`, a row with no match gets nulls.
+    Apply { input: Plan, scan: exec.ExtensionScan, on: Vec<exec.Ex>, keep: bool }
     /// Rows that table `table` of the query brings along. `ids[i]` numbers its field `fields[i]`.
     Held { table: u64, ids: Vec<u64>, fields: Vec<u64> }
     /// Table `table` of the query. `ids[i]` numbers its field `fields[i]`. `extra` holds columns that
@@ -77,6 +81,8 @@ pub enum Plan {
         bundled: Vec<u64> = [],
         /// Parallel to `ids`: whether the output column is wire-opaque and must not receive remote SQL predicates/join keys.
         opaque: Vec<bool> = [],
+        /// Metadata when this fragment executes on an attached ADBC child process instead of an iceblood server.
+        adbc: Option<AdbcRemoteMeta> = .None,
     }
 }
 
@@ -222,18 +228,30 @@ pub struct Statement {
     pub luck: exec.Luck = exec.Luck.seeded(0),
     /// Whether this statement has one.
     pub sown: bool = false,
+    /// Whether it has a SETVAL.
+    pub sets: bool = false,
     /// The stored sequences that it takes numbers from.
     pub numbers: Option<Numbering> = .None,
     /// Serialized visible-relations table for formatting `regclass` output columns.
     pub regclasses: str = "",
     /// Whether binding evaluated `current_user`, `session_user`, `current_role`, `user`, or `iceblood_principal_*`.
     pub used_caller: bool = false,
+    /// Negotiated filter and limit pushdown plans for row-producing table sources.
+    pub row_plans: Vec<RowScanPlan> = [],
+    /// True once `negotiate_row_sources` ran on this statement; every row-source scan must then have a plan.
+    pub row_negotiated: bool = false,
 }
 
 /// The columns `p` delivers.
 pub fn Plan.outputs(p: Plan) -> Vec<u64> {
     match p {
         .One => [],
+        .Extension(x) => [id for (id, _, _) in x.columns],
+        .Apply { input, scan, .. } => {
+            let out: Vec<u64> = input.outputs()
+            for (id, _, _) in scan.columns { out.push(id) }
+            out
+        }
         .Rows { ids, .. } | .Held { ids, .. } | .Scan { ids, .. } | .Set { ids, .. } | .Shared { ids, .. } | .Stored { ids, .. } | .Remote { ids, .. } => ids.clone(),
         .Recurse { ids, cycle, .. } => if cycle.keep_ids is .Some(kept) { kept.clone() } else { ids.clone() },
         .Filter { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Secure { input, .. } => input.outputs(),
@@ -277,8 +295,8 @@ pub fn Plan.outputs(p: Plan) -> Vec<u64> {
 /// The plans directly under `p`.
 pub fn Plan.inputs(p: Plan) -> Vec<Plan> {
     match p {
-        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } | .Remote { .. } => [],
-        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Secure { input, .. } => [input.clone()],
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } | .Remote { .. } => [],
+        .Filter { input, .. } | .Project { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } | .Apply { input, .. } | .Secure { input, .. } => [input.clone()],
         .Join { left, right, .. } | .Set { left, right, .. } => [left.clone(), right.clone()],
         .Recurse { base, step, cycle, .. } => {
             let out: Vec<Plan> = [base.clone(), step.clone()]
@@ -307,7 +325,7 @@ priv fn has_param(e: exec.Ex, params: Vec<u64>) -> bool {
 /// `p` over other plans than its [[Plan.inputs]], in the same order.
 pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
     match p {
-        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Shared { .. } | .Stored { .. } | .Remote { .. } => p.clone(),
+        .One | .Rows { .. } | .Held { .. } | .Extension(_) | .Scan { .. } | .Shared { .. } | .Stored { .. } | .Remote { .. } => p.clone(),
         .Filter { all, .. } => Plan.Filter { input: std.mem.replace<Plan>(mut new[0], .One), all: all.clone() },
         .Project { items, .. } => Plan.Project { input: std.mem.replace<Plan>(mut new[0], .One), items: items.clone() },
         .Join { join, .. } => Plan.Join { left: std.mem.replace<Plan>(mut new[0], .One), right: std.mem.replace<Plan>(mut new[1], .One), join: join.clone() },
@@ -337,6 +355,7 @@ pub fn Plan.over(p: Plan, move new: Vec<Plan>) -> Plan {
         .Cut { keys, limit, offset, percent, .. } => Plan.Cut { input: std.mem.replace<Plan>(mut new[0], .One), keys: keys.clone(), limit: limit.clone(), offset: offset.clone(), percent: percent },
         .Window { calls, .. } => Plan.Window { input: std.mem.replace<Plan>(mut new[0], .One), calls: calls.clone() },
         .Match { spec, .. } => Plan.Match { input: std.mem.replace<Plan>(mut new[0], .One), spec: spec.clone() },
+        .Apply { scan, on, keep, .. } => Plan.Apply { input: std.mem.replace<Plan>(mut new[0], .One), scan: scan.clone(), on: on.clone(), keep: keep },
         .Unnest { lists, ids, place, keep, .. } => Plan.Unnest { input: std.mem.replace<Plan>(mut new[0], .One), lists: lists.clone(), ids: ids.clone(), place: place, keep: keep },
         .Set { kind, ids, left_ids, right_ids, .. } => Plan.Set {
             kind: kind, left: std.mem.replace<Plan>(mut new[0], .One), right: std.mem.replace<Plan>(mut new[1], .One), ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
@@ -354,12 +373,12 @@ pub fn Plan.with_params(p: Plan, values: Vec<exec.Ex>) -> Plan fails { exec.Erro
 /// looking through a long chain of unary operators again at every child would take quadratic time.
 priv fn settled_plan(p: Plan) -> bool {
     match p {
-        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } => true,
+        .One | .Shared { .. } | .Stored { .. } | .Rows { .. } | .Held { .. } | .Extension(_) => true,
         .Remote { subplan, .. } => match subplan { .Some(b) => settled_plan(b.view()), .None => true },
         .Scan { filter, .. } => filter.len() == 0,
         .Sort { input, .. } | .Window { input, .. } | .Secure { input, .. } => settled_plan(input),
         .Set { left, right, .. } => settled_plan(left) && settled_plan(right),
-        .Filter { .. } | .Project { .. } | .Cut { .. } | .Join { .. } | .Region { .. } | .Aggregate { .. } | .Match { .. } | .Unnest { .. } | .Recurse { .. } => false,
+        .Filter { .. } | .Project { .. } | .Cut { .. } | .Join { .. } | .Region { .. } | .Aggregate { .. } | .Match { .. } | .Unnest { .. } | .Apply { .. } | .Recurse { .. } => false,
     }
 }
 
@@ -376,6 +395,7 @@ priv fn substitute_below(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exe
         .Stored { table, ids, keys } => .Stored { table: table, ids: move ids, keys: move keys },
         .Rows { ids, rows } => .Rows { ids: move ids, rows: move rows },
         .Held { table, ids, fields } => .Held { table: table, ids: move ids, fields: move fields },
+        .Extension(x) => .Extension(move x),
         .Scan { table, ids, fields, filter, extra } => .Scan { table: table, ids: move ids, fields: move fields, filter: filled(filter, values, true)?, extra: move extra },
         .Filter { input, all } => .Filter { input: substitute_below(move input, values)?, all: filled(all, values, true)? },
         .Sort { input, keys, limit, offset } => .Sort { input: substitute_below(move input, values)?, keys: move keys, limit: limit, offset: offset },
@@ -385,12 +405,12 @@ priv fn substitute_below(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exe
         }
         .Window { input, calls } => .Window { input: substitute_below(move input, values)?, calls: move calls },
         .Secure { name, input } => .Secure { name: move name, input: substitute_below(move input, values)? },
-        .Remote { server, sql, ids, ordered, estimate, raw, subplan, bundled } => {
+        .Remote { server, sql, ids, ordered, estimate, raw, subplan, bundled, opaque, adbc } => {
             let next_sub: Option<Box<Plan>> = match move subplan {
                 .Some(b) => .Some(Box.new(substitute_below(b.take(), values)?)),
                 .None => .None,
             }
-            .Remote { server: move server, sql: move sql, ids: move ids, ordered: ordered, estimate: estimate, raw: raw, subplan: move next_sub, bundled: move bundled }
+            .Remote { server: move server, sql: move sql, ids: move ids, ordered: ordered, estimate: estimate, raw: raw, subplan: move next_sub, bundled: move bundled, opaque: move opaque, adbc: move adbc }
         }
         .Match { input, spec } => {
             let below: Plan = substitute_below(move input, values)?
@@ -398,6 +418,7 @@ priv fn substitute_below(move p: Plan, values: Vec<exec.Ex>) -> Plan fails { exe
             for all in mut spec.later { all = filled(all, values)? }
             .Match { input: move below, spec: move spec }
         }
+        .Apply { input, scan, on, keep } => .Apply { input: substitute_below(move input, values)?, scan: move scan, on: filled(on, values)?, keep: keep },
         .Unnest { input, lists, ids, place, keep } => {
             let below: Plan = substitute_below(move input, values)?
             for e in mut lists { e = refold(e.with_params(values))? }
@@ -503,6 +524,11 @@ priv fn describe_all(xs: Vec<exec.Ex>) -> str { std.text.join([x.describe() for 
 
 /// One line per operator, indented by depth.
 pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
+    p.describe_with(depth, [], [], mut out)
+}
+
+/// Like [[Plan.describe]], annotating row-source scans with their source name, column names, and pushed filters.
+pub fn Plan.describe_with(p: Plan, depth: u64, tables: [TableInfo], row_plans: [RowScanPlan], mut out: Vec<str>) {
     if p is .Secure { name, .. } {
         out.push("${std.text.repeat("  ", depth)}Secure View ($name)")
         return
@@ -511,7 +537,15 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .One => "one row",
         .Rows { rows, .. } => "${rows.len()} rows",
         .Held { table, .. } => "metadata $table",
-        .Scan { table, ids, filter, .. } => "scan $table [${list(ids)}] ${describe_all(filter)}",
+        .Extension(x) => "table function ${x.name}",
+        .Apply { scan, on, keep, .. } => "${if keep { "left " } else { "" }}lateral table function ${scan.name} ${describe_all(on)}",
+        .Scan { table, ids, fields, filter, .. } => {
+            if table < tables.len() && tables[table].row_source is .Some(rs) {
+                describe_row_source_scan(rs.view(), table, ids, fields, filter, row_plans)
+            } else {
+                "scan $table [${list(ids)}] ${describe_all(filter)}"
+            }
+        }
         .Filter { all, .. } => "filter ${describe_all(all)}",
         .Project { items, .. } => {
             let parts: Vec<str> = []
@@ -542,5 +576,5 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .Remote { server, sql, estimate, .. } => "REMOTE $server: $sql (est. ${estimate.to_u64()} rows)",
     }
     out.push("${std.text.repeat("  ", depth)}$line")
-    for i in p.inputs() { i.describe(depth + 1, mut out) }
+    for i in p.inputs() { i.describe_with(depth + 1, tables, row_plans, mut out) }
 }

@@ -15,8 +15,10 @@ files go in `fts` and `hn` in the temporary directory.
 - `compact.py BIN SEED N` compacts N random tables, in order or sorted, whole or in part, with files that no index covers and deleted rows,
   and compares searches and rankings with the index and without.
 - `fields.py BIN SEED N` compares N random `bm25f` rankings over one to three columns with the formula written again in Python: without indexes, with indexes on some and on all columns, and after inserts and deletes.
+- `twins.py BIN SEED ROUNDS [ROWS]` changes a table with text and vector indexes and a twin without any alike, and compares rankings with sums, weights and filters, word filters, `fuse` and vector searches after each round.
 - `like.py BIN SEED N` compares N random `LIKE`, `ILIKE`, `contains` and `regexp_matches` filters, cut from the texts of the table, with and without a text index.
 - `fuse.py BIN SEED N` fuses N random text and vector rankings by `fuse(..)` and computes the same itself from the two queries' rows.
+- `fuse_join.py BIN SEED N` joins N fused rankings to their table and takes the best rows, with and without the shortcut `late-joins`. Ids of the table repeat, are null, or were deleted.
 - `stems.py BIN SEED [TEXTFILE]` compares every stemmer with the original (`pip install snowballstemmer`), on the words of a file
   and 200,000 made of the stemmer's own endings.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
@@ -31,3 +33,13 @@ files go in `fts` and `hn` in the temporary directory.
 - `measure_bounds.py PARQUET [COLUMN]` simulates what a ranking has to read: how many blocks reach the bar by our bounds and by
   their true best, and the bytes of lists that may be read only at candidates. For [the second review](../../docs/research/search-second-review.md),
   40 seconds over the comments of `hn.py` in one file; needs numpy and pyarrow.
+- `searchbench_make.py DIR [GROUPS] [first|spread]` gets a sample of the logs of [SearchBench](https://github.com/quickwit-oss/searchbench),
+  448 MB and 9.9 million rows by default. `searchbench.py load BIN LAKE SOURCE` makes the table and its index, `check BIN LAKE SOURCE` compares
+  the answers of its 92 queries with DuckDB and with BM25 written again, and tells which of them the index serves,
+  `answers BIN LAKE LOG.gz` compares them with a published run where DuckDB would need too much memory, and
+  `run OUT.json LAKE NAME=BIN..` times them cold and hot for several builds: on a local disk, with `S3SIM` on simulated S3, or on S3.
+  The queries are in `searchbench.sql`, with those that we can't express or rank otherwise.
+- `lucene.py TABLE OUT NAME=BIN..` compares rankings in Lucene and in builds of iceblood over a table such as that of `hn.py`: warm, with one
+  segment and several, one thread and several, top 10 and 100, and explains where the best rows differ. It runs in the image of `lucene/Dockerfile`,
+  which has pinned versions of Java and Lucene:
+  `docker build --build-arg BASE=<an image that runs iceblood, with Python, pyarrow and numpy> -t iceblood-lucene tests/fts/lucene`.

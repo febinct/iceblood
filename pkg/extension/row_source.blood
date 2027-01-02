@@ -1,0 +1,2129 @@
+/// Native C11 `IB_ROW_SOURCE` (kind = 10) runtime bridge.
+///
+/// Calls `ib_row_source` callbacks directly on the calling thread (`step_scan` runs directly on
+/// each scan worker thread with no cross-thread request channel). Uses `pkg/arrow_c` for all
+/// Arrow C Data Interface schema and array imports.
+namespace extension
+
+priv const ROW_SOURCE_BYTES: u64 = 96
+priv const RS_HOST_BYTES: u64 = 32
+priv const RS_OPT_BYTES: u64 = 32
+priv const RS_EST_BYTES: u64 = 40
+priv const RS_READ_REQ_BYTES: u64 = 72
+priv const RS_FILTER_VAL_BYTES: u64 = 48
+priv const RS_FILTER_SPEC_BYTES: u64 = 32
+priv const RS_ORDER_KEY_BYTES: u64 = 8
+priv const RS_SCAN_REQ_BYTES: u64 = 120
+priv const RS_SCAN_REPLY_BYTES: u64 = 24
+priv const RS_BATCH_BYTES: u64 = 64
+priv const RS_COL_HEAD_BYTES: u64 = 120
+priv const RS_COL_SCHEMA_OFF: u64 = 120
+priv const RS_COL_ARROW_OFF: u64 = 192
+priv const RS_BATCH_COL_BYTES: u64 = 272
+priv const RS_MAX_ROWS: u64 = 0x3fff_ffff
+priv const RS_MAX_URL_BYTES: u64 = 65_536
+
+// Immutable per-job host descriptor allocated once in open()/scan() and freed in close().
+// Read lock-free from any scan worker via CallApi.copy_u64_in.
+priv const HJ_TAG: u64 = 0
+priv const HJ_CJOB: u64 = 1
+priv const HJ_OPEN: u64 = 2
+priv const HJ_DESCRIBE: u64 = 3
+priv const HJ_SCAN: u64 = 4
+priv const HJ_STEP_OPEN: u64 = 5
+priv const HJ_STEP_SCAN: u64 = 6
+priv const HJ_NEXT_READ: u64 = 7
+priv const HJ_READ_DONE: u64 = 8
+priv const HJ_CANCEL: u64 = 9
+priv const HJ_CLOSE: u64 = 10
+priv const HJ_NCOLS: u64 = 11
+priv const HJ_WORKERS: u64 = 12
+priv const HJ_BLOCKS: u64 = 13
+priv const HJ_ARROW_KEYS: u64 = 14
+priv const HJ_STATE_KEYS: u64 = 15
+priv const HJ_WORDS: u64 = 16
+priv const HJ_BYTES: u64 = 128
+priv const HJ_TAG_OPEN: u64 = 1
+priv const HJ_TAG_SCAN: u64 = 2
+
+priv const RS_ARROW_OPTS: arrow_c.Options = arrow_c.Options {
+    reject_date64_time_of_day: false,
+    allow_decimal256: false,
+    allow_intervals_and_durations: true,
+    allow_extended_types: true,
+    strict_utf8_schema: true,
+    strict_timestamp_colon: true,
+    preserve_dict_ordered: true,
+    materialize_complex_dicts: false,
+    bounded_metadata: true,
+    max_depth: 32,
+    strict_bounds: true,
+    validate_dict_keys: true,
+}
+
+@repr(C)
+priv struct NativeRowSource {
+    priv size: u64,
+    priv abilities: u64,
+    priv user: u64,
+    priv open: u64,
+    priv describe: u64,
+    priv scan: u64,
+    priv step_open: u64,
+    priv step_scan: u64,
+    priv next_read: u64,
+    priv read_done: u64,
+    priv cancel: u64,
+    priv close: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsHost {
+    priv size: u64,
+    priv max_workers: u32,
+    priv reserved: u32,
+    priv batch_rows: u64,
+    priv memory_bytes: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsOption {
+    priv key_data: u64,
+    priv key_size: u64,
+    priv val_data: u64,
+    priv val_size: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsEstimate {
+    priv size: u64,
+    priv flags: u64,
+    priv has_rows: u8,
+    priv _r1: u8,
+    priv _r2: u8,
+    priv _r3: u8,
+    priv _r4: u32,
+    priv estimated_rows: u64,
+    priv estimated_bytes: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsFilterValue {
+    priv kind: u32,
+    priv scale: i32,
+    priv i64_val: i64,
+    priv u64_val: u64,
+    priv f64_val: f64,
+    priv bytes_data: u64,
+    priv bytes_size: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsFilterSpec {
+    priv op: u32,
+    priv column: u32,
+    priv value_count: u64,
+    priv value_size: u64,
+    priv values: u64,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsOrderKey {
+    priv column: u32,
+    priv descending: u8,
+    priv nulls_first: u8,
+    priv _r0: u8,
+    priv _r1: u8,
+}
+
+@repr(C) @derive(Copy)
+priv struct NativeRsScanReply {
+    priv size: u64,
+    priv limit_applied: u8,
+    priv _r1: u8,
+    priv _r2: u8,
+    priv _r3: u8,
+    priv _r4: u32,
+    priv filter_status: u64,
+}
+
+priv fn read_native_row_source(p: u64) -> NativeRowSource needs { std.Unsafe } {
+    NativeRowSource {
+        size: at<u64>(p).read(),
+        abilities: at<u64>(p + 8).read(),
+        user: at<u64>(p + 16).read(),
+        open: at<u64>(p + 24).read(),
+        describe: at<u64>(p + 32).read(),
+        scan: at<u64>(p + 40).read(),
+        step_open: at<u64>(p + 48).read(),
+        step_scan: at<u64>(p + 56).read(),
+        next_read: at<u64>(p + 64).read(),
+        read_done: at<u64>(p + 72).read(),
+        cancel: at<u64>(p + 80).read(),
+        close: at<u64>(p + 88).read(),
+    }
+}
+
+/// Immutable descriptor handle stored in `std.hot` for a bound native `IB_ROW_SOURCE`.
+priv linear struct RowSourceTarget {
+    rs: NativeRowSource,
+}
+
+/// Binds a validated `Kind.RowSource` function into a `rowsource.SourceInfo` handle.
+/// Multi-worker capability (`ABILITY_MULTI_WORKER`) is enabled only when `IB_PARALLEL` (8) is set.
+pub fn bind_row_source(f: Function) -> rowsource.SourceInfo needs { std.Unsafe } fails { Error } {
+    if !f.is_row_source() { fail .Message { what: "${f.name}: expected IB_ROW_SOURCE" } }
+    let rs: NativeRowSource = read_native_row_source(f.address)
+    let abilities: u64 = (rs.abilities & 15) | (if (f.flags & 8) != 0 { rowsource.ABILITY_MULTI_WORKER } else { 0 })
+    let handle: u64 = match std.hot.try_box_new_shared<RowSourceTarget>(RowSourceTarget { rs }) {
+        .Ok(key) => key,
+        .Err(t) => {
+            let RowSourceTarget { .. } = move t
+            fail .Message { what: "too many native row sources" }
+        }
+    }
+    rowsource.SourceInfo { name: f.name.clone(), id: rowsource.SourceId { handle, abilities } }
+}
+
+/// Releases a bound `rowsource.SourceInfo` handle before closing its shared library.
+pub fn unbind_row_source(info: rowsource.SourceInfo) {
+    let RowSourceTarget { .. } = std.hot.box_into_inner<RowSourceTarget>(info.id.handle)
+}
+
+priv fn load_row_source(handle: u64) -> Option<NativeRowSource> {
+    let tag = std.hot.box_key<RowSourceTarget>()
+    loop {
+        match std.hot.try_box_lease<RowSourceTarget>(handle, tag) {
+            .Claimed(pair) => {
+                let (lease, t) = move pair
+                let rs: NativeRowSource = t.rs.clone()
+                std.hot.box_restore(move lease, move t)
+                return .Some(move rs)
+            }
+            .Busy => continue,
+            .Invalid => return .None,
+        }
+    }
+}
+
+priv fn rs_err_text(p: u64) -> str needs { CallApi, std.Unsafe } {
+    let n: u64 = 0
+    while n < CALL_ERROR_BYTES && at<u8>(p + n).read() != 0 { n += 1 }
+    if n == 0 { return "row source callback failed without a message" }
+    std.text.from_utf8_lossy(get_bytes(p, n))
+}
+
+priv fn rs_alloc(size: u64) -> u64 needs { CallApi } fails { rowsource.Error } {
+    let p: u64 = CallApi.calloc(1, size).raw()
+    if p == 0 { fail .Source { what: "out of memory calling native row source" } }
+    p
+}
+
+priv fn release_c_schema(ptr: u64) needs { CallApi, std.Unsafe } {
+    if ptr == 0 { return }
+    let cb: u64 = at<u64>(ptr + 56).read()
+    if cb != 0 { CallApi.release(cb, ptr) }
+    arrow_c.ArrowSchema.zero(ptr)
+}
+
+priv fn align8(n: u64) -> u64 { (n + 7) & (std.u64.MAX ^ 7u64) }
+
+priv fn write_cstr_alloc(s: str, mut allocs: Vec<u64>) -> u64 needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+    let bs: [u8] = std.bytes.of_str(s)
+    let p: u64 = rs_alloc(bs.len() + 1)?
+    allocs.push(p)
+    if bs.len() > 0 { put_bytes(p, bs) }
+    at<u8>(p + bs.len()).write(0)
+    p
+}
+
+/// Builds a temporary C `ArrowSchema` tree from `field` when a library omits per-batch `cols[c].schema`.
+/// All temporary allocations are appended to `allocs` and freed by the caller via `defer`.
+priv fn build_temp_schema(field: arrow.Field, mut allocs: Vec<u64>) -> u64 needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+    let sp: u64 = rs_alloc(arrow_c.SCHEMA_BYTES)?
+    allocs.push(sp)
+    let name_ptr: u64 = write_cstr_alloc(field.name, mut allocs)?
+    let flags: i64 = if field.nullable { arrow_c.FLAG_NULLABLE } else { 0 }
+    let fmt: str = ""
+    let children_ptrs: Vec<u64> = []
+    let dict_ptr: u64 = 0
+    match field.data_type {
+        .Null => { fmt = "n" }
+        .Boolean => { fmt = "b" }
+        .Int8 => { fmt = "c" }
+        .UInt8 => { fmt = "C" }
+        .Int16 => { fmt = "s" }
+        .UInt16 => { fmt = "S" }
+        .Int32 => { fmt = "i" }
+        .UInt32 => { fmt = "I" }
+        .Int64 => { fmt = "l" }
+        .UInt64 => { fmt = "L" }
+        .Float32 => { fmt = "f" }
+        .Float64 => { fmt = "g" }
+        .Utf8 => { fmt = "u" }
+        .LargeUtf8 => { fmt = "U" }
+        .Binary => { fmt = "z" }
+        .LargeBinary => { fmt = "Z" }
+        .FixedSizeBinary { byte_width } => { fmt = "w:$byte_width" }
+        .Date32 => { fmt = "tdD" }
+        .Date64 => { fmt = "tdm" }
+        .Time32 { unit } => {
+            fmt = match unit { .Second => "tts", _ => "ttm" }
+        }
+        .Time64 { unit } => {
+            fmt = match unit { .Nanosecond => "ttn", _ => "ttu" }
+        }
+        .Timestamp { unit, timezone } => {
+            let u: str = match unit { .Second => "s", .Millisecond => "m", .Microsecond => "u", .Nanosecond => "n" }
+            let tz: str = timezone ?? ""
+            fmt = "ts$u:$tz"
+        }
+        .Duration { unit } => {
+            let u: str = match unit { .Second => "s", .Millisecond => "m", .Microsecond => "u", .Nanosecond => "n" }
+            fmt = "tD$u"
+        }
+        .IntervalMonthDayNano => { fmt = "tin" }
+        .Decimal128 { precision, scale } => { fmt = "d:$precision,$scale" }
+        .List { item } => {
+            fmt = "+l"
+            children_ptrs.push(build_temp_schema(item.view().to_owned(), mut allocs)?)
+        }
+        .LargeList { item } => {
+            fmt = "+L"
+            children_ptrs.push(build_temp_schema(item.view().to_owned(), mut allocs)?)
+        }
+        .FixedSizeList { item, list_size } => {
+            fmt = "+w:$list_size"
+            children_ptrs.push(build_temp_schema(item.view().to_owned(), mut allocs)?)
+        }
+        .Struct { fields } => {
+            fmt = "+s"
+            for kf in fields { children_ptrs.push(build_temp_schema(kf, mut allocs)?) }
+        }
+        .Map { entries, sorted } => {
+            fmt = "+m"
+            if sorted { flags = flags | arrow_c.FLAG_MAP_KEYS_SORTED }
+            children_ptrs.push(build_temp_schema(entries.view().to_owned(), mut allocs)?)
+        }
+        .Dictionary { key_type, value_type, ordered } => {
+            if ordered { flags = flags | arrow_c.FLAG_DICTIONARY_ORDERED }
+            fmt = match key_type {
+                .Int8 => "c", .UInt8 => "C", .Int16 => "s", .UInt16 => "S",
+                .Int32 => "i", .UInt32 => "I", .Int64 => "l", .UInt64 => "L",
+            }
+            let vf = arrow.Field { name: "", data_type: value_type.view().to_owned(), nullable: true, dict_id: .None, metadata: [] }
+            dict_ptr = build_temp_schema(vf, mut allocs)?
+        }
+    }
+    let fmt_ptr: u64 = write_cstr_alloc(fmt, mut allocs)?
+    let kids_arr: u64 = 0
+    if children_ptrs.len() > 0 {
+        kids_arr = rs_alloc(children_ptrs.len() * 8)?
+        allocs.push(kids_arr)
+        for i in 0..children_ptrs.len() {
+            at<u64>(kids_arr + i * 8).write(children_ptrs[i])
+        }
+    }
+    arrow_c.ArrowSchema.write(arrow_c.ArrowSchema {
+        format: fmt_ptr,
+        name: name_ptr,
+        metadata: 0,
+        flags: flags,
+        n_children: children_ptrs.len().to_i64(),
+        children: kids_arr,
+        dictionary: dict_ptr,
+        release: 0,
+        private_data: 0,
+    }, sp)
+    sp
+}
+
+priv fn arrow_err(col: u64, e: arrow_c.Error) -> rowsource.Error {
+    .InvalidData { what: "column $col Arrow C import failed: $e" }
+}
+
+/// Validates C `ArrowArray` structural invariants (lengths, null counts, missing buffers/children)
+/// before `pkg/arrow_c` reads any data buffer.
+priv fn validate_c_array_tree(arr_ptr: u64, schema_ptr: u64, col: u64, expected_len: Option<u64>, depth: u64) needs { std.Unsafe } fails { rowsource.Error } {
+    if depth > 32 { fail .InvalidData { what: "column $col Arrow nesting depth exceeds 32" } }
+    if arr_ptr == 0 || schema_ptr == 0 { fail .InvalidData { what: "column $col has NULL ArrowArray or ArrowSchema pointer" } }
+    let a: arrow_c.ArrowArray = arrow_c.ArrowArray.read(arr_ptr)
+    let s: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(schema_ptr)
+    let fmt_opt: Option<str> = arrow_c.read_cstr(s.format) catch { e => fail arrow_err(col, e) }
+    let .Some(fmt) = fmt_opt else { fail .InvalidData { what: "column $col ArrowSchema has NULL format" } }
+    if a.length < 0 || a.offset < 0 {
+        fail .InvalidData { what: "column $col ArrowArray has negative length (${a.length}) or offset (${a.offset})" }
+    }
+    if expected_len is .Some(want) && a.length.to_u64() != want {
+        fail .InvalidData { what: "column $col ArrowArray length ${a.length} != expected $want" }
+    }
+    if a.null_count < -1 || a.null_count > a.length {
+        fail .InvalidData { what: "column $col ArrowArray null_count ${a.null_count} out of range for length ${a.length}" }
+    }
+    if a.n_buffers < 0 || a.n_children < 0 {
+        fail .InvalidData { what: "column $col ArrowArray has negative n_buffers or n_children" }
+    }
+    if a.n_buffers > 0 && a.buffers == 0 {
+        fail .InvalidData { what: "column $col ArrowArray has NULL buffers array" }
+    }
+    if a.n_children > 0 && a.children == 0 {
+        fail .InvalidData { what: "column $col ArrowArray has NULL children array" }
+    }
+    if s.dictionary != 0 {
+        if a.null_count > 0 && (a.n_buffers < 1 || at<u64>(a.buffers).read() == 0) {
+            fail .InvalidData { what: "column $col dictionary ArrowArray has null_count > 0 without validity buffer" }
+        }
+        if a.n_buffers < 2 { fail .InvalidData { what: "column $col dictionary ArrowArray missing key buffer" } }
+        if a.length > 0 && at<u64>(a.buffers + 8).read() == 0 {
+            fail .InvalidData { what: "column $col dictionary ArrowArray has NULL key buffer" }
+        }
+        if a.dictionary == 0 { fail .InvalidData { what: "column $col dictionary ArrowArray has NULL dictionary pointer" } }
+        validate_c_array_tree(a.dictionary, s.dictionary, col, .None, depth + 1)?
+        return
+    }
+    if fmt == "n" { return }
+    if a.null_count > 0 && (a.n_buffers < 1 || at<u64>(a.buffers).read() == 0) {
+        fail .InvalidData { what: "column $col ArrowArray has null_count ${a.null_count} without validity buffer" }
+    }
+    if a.null_count == 0 && a.length > 0 && a.n_buffers >= 1 && a.buffers != 0 {
+        let vptr: u64 = at<u64>(a.buffers).read()
+        if vptr != 0 {
+            let start: u64 = a.offset.to_u64()
+            let len_u: u64 = a.length.to_u64()
+            let bm: Vec<u8> = arrow_c.read_bytes(vptr + start / 8, (start % 8 + len_u + 7) / 8)
+            for r in 0..len_u {
+                let bit: u64 = (start % 8) + r
+                if ((bm[bit / 8] >> (bit % 8).to_u8()) & 1) == 0 {
+                    fail .InvalidData { what: "column $col ArrowArray null_count 0 disagrees with validity bitmap at row $r" }
+                }
+            }
+        }
+    }
+    if fmt is "u" | "U" | "z" | "Z" {
+        if a.n_buffers < 3 { fail .InvalidData { what: "column $col binary/text ArrowArray has ${a.n_buffers} buffers, need 3" } }
+        if a.length > 0 && at<u64>(a.buffers + 8).read() == 0 {
+            fail .InvalidData { what: "column $col binary/text ArrowArray has NULL offsets buffer" }
+        }
+        return
+    }
+    if fmt is "vu" | "vz" {
+        if a.n_buffers < 2 { fail .InvalidData { what: "column $col view ArrowArray missing views buffer" } }
+        if a.length > 0 && at<u64>(a.buffers + 8).read() == 0 {
+            fail .InvalidData { what: "column $col view ArrowArray has NULL views buffer" }
+        }
+        return
+    }
+    if fmt is "+l" | "+L" | "+m" {
+        if a.n_buffers < 2 { fail .InvalidData { what: "column $col list/map ArrowArray missing offsets buffer" } }
+        if a.length > 0 && at<u64>(a.buffers + 8).read() == 0 {
+            fail .InvalidData { what: "column $col list/map ArrowArray has NULL offsets buffer" }
+        }
+        if a.n_children != 1 || s.n_children != 1 || a.children == 0 || s.children == 0 {
+            fail .InvalidData { what: "column $col list/map ArrowArray missing child" }
+        }
+        validate_c_array_tree(at<u64>(a.children).read(), at<u64>(s.children).read(), col, .None, depth + 1)?
+        return
+    }
+    if fmt.starts_with("+w:") {
+        if a.n_buffers < 1 { fail .InvalidData { what: "column $col fixed-size list ArrowArray missing validity slot" } }
+        if a.n_children != 1 || s.n_children != 1 || a.children == 0 || s.children == 0 {
+            fail .InvalidData { what: "column $col fixed-size list ArrowArray missing child" }
+        }
+        validate_c_array_tree(at<u64>(a.children).read(), at<u64>(s.children).read(), col, .None, depth + 1)?
+        return
+    }
+    if fmt == "+s" {
+        if a.n_buffers < 1 { fail .InvalidData { what: "column $col struct ArrowArray missing validity slot" } }
+        if a.n_children != s.n_children {
+            fail .InvalidData { what: "column $col struct child count ${a.n_children} != schema ${s.n_children}" }
+        }
+        for k in 0..a.n_children.to_u64() {
+            let ca_ptr: u64 = at<u64>(a.children + k * 8).read()
+            let cs_ptr: u64 = at<u64>(s.children + k * 8).read()
+            validate_c_array_tree(ca_ptr, cs_ptr, col, .None, depth + 1)?
+            let ca: arrow_c.ArrowArray = arrow_c.ArrowArray.read(ca_ptr)
+            if ca.length < a.offset + a.length {
+                fail .InvalidData { what: "column $col struct child $k length ${ca.length} < parent offset+length (${a.offset + a.length})" }
+            }
+        }
+        return
+    }
+    // Primitive / boolean / fixed-size binary / decimal / temporal / interval.
+    if a.n_buffers < 2 { fail .InvalidData { what: "column $col primitive ArrowArray has ${a.n_buffers} buffers, need 2" } }
+    if a.length > 0 && at<u64>(a.buffers + 8).read() == 0 {
+        fail .InvalidData { what: "column $col primitive ArrowArray has NULL values buffer" }
+    }
+}
+
+priv fn filter_op_code(op: rowsource.FilterOp) -> u32 {
+    match op {
+        .Eq => 1, .Ne => 2, .Lt => 3, .Le => 4, .Gt => 5, .Ge => 6,
+        .In => 7, .IsNull => 8, .IsNotNull => 9, .Prefix => 10, .Substring => 11,
+    }
+}
+
+priv fn is_string_dtype(dt: arrow.DataType) -> bool {
+    match dt {
+        .Utf8 | .LargeUtf8 | .Binary | .LargeBinary => true,
+        .Dictionary { value_type, .. } => value_type.view() is .Utf8 | .LargeUtf8 | .Binary | .LargeBinary,
+        _ => false,
+    }
+}
+
+/// Per-worker reusable slot for Arrow C Data Interface column imports (`IB_RS_COL_ARROW`).
+/// Allocated once per scan worker in `scan()`, reused across batches without per-step boxing,
+/// and freed once in `close()`. Also caches default temporary `ArrowSchema` trees per column.
+priv struct WorkerArrowSlot {
+    priv temp_schemas: Vec<u64>,
+    priv temp_allocs: Vec<u64>,
+    priv col_ptr: u64 = 0,
+    priv col_idx: u64 = 0,
+    priv n_rows: u64 = 0,
+    priv expected: Option<arrow.Field> = .None,
+    priv result: Option<Result<(arrow.Array, u64), rowsource.Error>> = .None,
+}
+
+/// Per-worker reusable state for direct batch consumption without intermediate `DecodedCol`
+/// allocations. Holds the live batch's validated column headers, imported Arrow arrays,
+/// worker-local dictionary caches, string-view data buffer tables, and L1-sized scratch buffers.
+priv struct WorkerState {
+    priv active: bool = false,
+    priv active_rows: u64 = 0,
+    priv col_heads: Vec<[u64; 15]>,
+    priv view_ptrs: Vec<Vec<u64>>,
+    priv view_lens: Vec<Vec<u64>>,
+    priv arrows: Vec<Option<arrow.Array>>,
+    priv arrow_dict_maps: Vec<Vec<u32>>,
+    priv arrow_dict_gens: Vec<u64>,
+    priv dict_caches: Vec<rowsource.WorkerDictCache>,
+    priv scratch_u32: Vec<u32>,
+    priv scratch_bytes: Vec<u8>,
+    priv scratch_str: Vec<u8>,
+    priv scratch_bm: Vec<u8>,
+    priv nested_buf: Vec<u8>,
+}
+
+priv fn new_worker_state(n_cols: u64) -> WorkerState {
+    WorkerState {
+        col_heads: [[0u64; 15] for _ in 0..n_cols],
+        view_ptrs: [[] for _ in 0..n_cols],
+        view_lens: [[] for _ in 0..n_cols],
+        arrows: [.None for _ in 0..n_cols],
+        arrow_dict_maps: [[] for _ in 0..n_cols],
+        arrow_dict_gens: [0u64 for _ in 0..n_cols],
+        dict_caches: [rowsource.WorkerDictCache {} for _ in 0..n_cols],
+        scratch_u32: Vec.filled<u32>(parquet.BATCH + 1, 0),
+        scratch_bytes: Vec.filled<u8>(parquet.BATCH * 16, 0),
+        scratch_str: Vec.filled<u8>(4096, 0),
+        scratch_bm: Vec.filled<u8>(256, 0),
+        nested_buf: [],
+    }
+}
+
+/// Same-thread trampoline used ONLY for `IB_RS_COL_ARROW` columns, reusing the worker's
+/// pre-allocated `WorkerArrowSlot` (no `std.hot.try_box_new` per call).
+@c_fn("iceblood_ext_rs_arrow")
+pub fn on_rs_arrow(key: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let tag = std.hot.box_key<WorkerArrowSlot>()
+            if std.hot.try_box_lease<WorkerArrowSlot>(key, tag) is .Claimed(pair) {
+                let (lease, slot) = move pair
+                let exp_opt: Option<arrow.Field> = std.mem.replace<Option<arrow.Field>>(mut slot.expected, .None)
+                if move exp_opt is .Some(exp) {
+                    let res: Result<(arrow.Array, u64), rowsource.Error> = try import_arrow_col_impl(mut slot, slot.col_ptr, slot.col_idx, slot.n_rows, exp)
+                    slot.result = .Some(move res)
+                }
+                std.hot.box_restore(move lease, move slot)
+            }
+        }
+    }
+    0
+}
+
+priv fn import_arrow_col_impl(mut slot: WorkerArrowSlot, col_ptr: u64, c: u64, n_rows: u64, exp: arrow.Field) -> (arrow.Array, u64) needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+    let schema_ptr: u64 = col_ptr + RS_COL_SCHEMA_OFF
+    let arr_ptr: u64 = col_ptr + RS_COL_ARROW_OFF
+    let use_schema_ptr: u64 = if at<u64>(schema_ptr).read() != 0 {
+        schema_ptr
+    } else if c < slot.temp_schemas.len() && slot.temp_schemas[c] != 0 {
+        slot.temp_schemas[c]
+    } else {
+        let built: u64 = build_temp_schema(exp, mut slot.temp_allocs)?
+        if c < slot.temp_schemas.len() { slot.temp_schemas[c] = built }
+        built
+    }
+    validate_c_array_tree(arr_ptr, use_schema_ptr, c, .Some(n_rows), 0)?
+    let dict_ids: i64 = 0
+    let imported_field: arrow.Field = arrow_c.import_field_schema(use_schema_ptr, RS_ARROW_OPTS, mut dict_ids) catch { e => fail arrow_err(c, e) }
+    if !rowsource.types_match(imported_field.data_type, exp.data_type) {
+        fail .InvalidData { what: "column $c Arrow schema type ${imported_field.data_type} does not match expected ${exp.data_type}" }
+    }
+    let c_arr: arrow_c.ArrowArray = arrow_c.ArrowArray.read(arr_ptr)
+    let arr: arrow.Array = arrow_c.import_array(c_arr, use_schema_ptr, imported_field.data_type, 0, n_rows, RS_ARROW_OPTS) catch { e => fail arrow_err(c, e) }
+    if c_arr.null_count >= 0 && c_arr.null_count.to_u64() != arr.null_count() {
+        fail .InvalidData { what: "column $c ArrowArray null_count ${c_arr.null_count} != bitmap null count ${arr.null_count()}" }
+    }
+    (move arr, n_rows * 8)
+}
+
+priv fn import_arrow_col_reused(arrow_key: u64, col_ptr: u64, c: u64, n_rows: u64, exp: arrow.Field) -> (arrow.Array, u64) needs { CallApi } fails { rowsource.Error } {
+    if arrow_key == 0 { fail .Source { what: "missing worker arrow slot for column $c" } }
+    let tag = std.hot.box_key<WorkerArrowSlot>()
+    match move (std.hot.try_box_lease<WorkerArrowSlot>(arrow_key, tag)) {
+        .Claimed(pair) => {
+            let (lease, slot) = move pair
+            slot.col_ptr = col_ptr
+            slot.col_idx = c
+            slot.n_rows = n_rows
+            slot.expected = .Some(exp.clone())
+            slot.result = .None
+            std.hot.box_restore(move lease, move slot)
+        }
+        .Busy | .Invalid => fail .Source { what: "worker arrow slot unavailable for column $c" },
+    }
+    let _ = CallApi.rs_enter_call(CallApi.rs_arrow_fn().raw(), arrow_key)
+    let out: Option<Result<(arrow.Array, u64), rowsource.Error>> = match move (std.hot.try_box_lease<WorkerArrowSlot>(arrow_key, tag)) {
+        .Claimed(pair) => {
+            let (lease, slot) = move pair
+            let r: Option<Result<(arrow.Array, u64), rowsource.Error>> = std.mem.replace<Option<Result<(arrow.Array, u64), rowsource.Error>>>(mut slot.result, .None)
+            std.hot.box_restore(move lease, move slot)
+            move r
+        }
+        .Busy | .Invalid => .None,
+    }
+    match move out {
+        .Some(r) => r?,
+        .None => fail .Source { what: "worker arrow import produced no result for column $c" },
+    }
+}
+
+priv fn err_from_buf(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    if n == 0 { return "row source callback failed without a message" }
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+priv fn load_u64_raw(addr: u64) -> u64 needs { CallApi } {
+    let w: [u64; 1] = [0u64; 1]
+    let _ = CallApi.copy_u64_in(mut w, addr, 8)
+    w[0]
+}
+
+priv fn load_host_job(job: u64) -> [u64; 16] needs { CallApi } {
+    let hj: [u64; 16] = [0u64; 16]
+    let _ = CallApi.copy_u64_in(mut hj, job, HJ_BYTES)
+    hj
+}
+
+priv fn flat_prim_from_code(kind: u32) -> Option<rowsource.FlatPrimKind> {
+    match kind {
+        2 => .Some(.Int64),
+        3 => .Some(.Float64),
+        6 => .Some(.Bool),
+        7 => .Some(.Int8),
+        8 => .Some(.Int16),
+        9 => .Some(.Int32),
+        10 => .Some(.UInt8),
+        11 => .Some(.UInt16),
+        12 => .Some(.UInt32),
+        13 => .Some(.UInt64),
+        14 => .Some(.Float32),
+        _ => .None,
+    }
+}
+
+priv fn release_worker_block(block: u64, cols_ptr: u64, n_cols: u64) needs { CallApi } {
+    let b_end: [u64; 8] = [0u64; 8]
+    let _ = CallApi.copy_u64_in(mut b_end, block, RS_BATCH_BYTES)
+    for c in 0..n_cols {
+        let cp: u64 = cols_ptr + c * RS_BATCH_COL_BYTES
+        let s_rel: u64 = load_u64_raw(cp + RS_COL_SCHEMA_OFF + 56)
+        if s_rel != 0 { CallApi.release(s_rel, cp + RS_COL_SCHEMA_OFF) }
+        let a_rel: u64 = load_u64_raw(cp + RS_COL_ARROW_OFF + 64)
+        if a_rel != 0 { CallApi.release(a_rel, cp + RS_COL_ARROW_OFF) }
+    }
+    if b_end[6] != 0 { CallApi.release(b_end[6], b_end[7]) }
+}
+
+priv fn load_view_buffers(
+    c: u64,
+    label: str,
+    data_bufs_ptr: u64,
+    data_lens_ptr: u64,
+    n_data_bufs: u64,
+    mut view_ptrs: Vec<u64>,
+    mut view_lens: Vec<u64>,
+) needs { CallApi } fails { rowsource.Error } {
+    if n_data_bufs > 0 {
+        if data_bufs_ptr == 0 || data_lens_ptr == 0 {
+            fail .InvalidData { what: "column $c $label missing data_buffers or data_buffer_lens" }
+        }
+        if view_ptrs.len() != n_data_bufs { view_ptrs = Vec.filled<u64>(n_data_bufs, 0) }
+        if view_lens.len() != n_data_bufs { view_lens = Vec.filled<u64>(n_data_bufs, 0) }
+        let _ = CallApi.copy_u64_in(mut view_ptrs, data_bufs_ptr, n_data_bufs * 8)
+        let _ = CallApi.copy_u64_in(mut view_lens, data_lens_ptr, n_data_bufs * 8)
+        for bi in 0..n_data_bufs {
+            if view_lens[bi] > 0 && view_ptrs[bi] == 0 {
+                fail .InvalidData { what: "column $c $label data buffer $bi is NULL with length ${view_lens[bi]}" }
+            }
+        }
+    } else {
+        view_ptrs.clear()
+        view_lens.clear()
+    }
+}
+
+/// Validates flat column header `head` once per batch and sets up per-batch metadata
+/// (worker-local dictionary cache or string-view data buffer tables) without copying
+/// row payloads into intermediate `DecodedCol` vectors.
+priv fn prepare_flat_col(
+    head: [u64; 15],
+    c: u64,
+    n_rows: u64,
+    exp: arrow.Field,
+    allow_flat: bool,
+    mut dict_cache: rowsource.WorkerDictCache,
+    mut view_ptrs: Vec<u64>,
+    mut view_lens: Vec<u64>,
+) -> u64 needs { CallApi } fails { rowsource.Error } {
+    let kind: u32 = (head[0] & 0xffff_ffffu64).to_u32()
+    let valid_ptr: u64 = head[1]
+    let valid_len: u64 = head[2]
+    let values_ptr: u64 = head[3]
+    let values_len: u64 = head[4]
+    let offsets_ptr: u64 = head[5]
+    let offsets_len: u64 = head[6]
+    let bytes_ptr: u64 = head[7]
+    let bytes_len: u64 = head[8]
+    let codes_ptr: u64 = head[9]
+    let codes_len: u64 = head[10]
+    let dict_id: u64 = head[11]
+    let data_bufs_ptr: u64 = head[12]
+    let data_lens_ptr: u64 = head[13]
+    let n_data_bufs: u64 = head[14]
+    let need_bm: u64 = (n_rows + 7) / 8
+
+    if flat_prim_from_code(kind) is .Some(pk) {
+        if !allow_flat { fail .InvalidData { what: "column $c returned flat $pk column when flat batches are disabled" } }
+        if !rowsource.flat_prim_matches(pk, exp.data_type) {
+            fail .InvalidData { what: "column $c returned flat $pk for expected type ${exp.data_type}" }
+        }
+        if values_len < n_rows {
+            fail .InvalidData { what: "column $c values_len $values_len < n_rows $n_rows" }
+        }
+        if n_rows > 0 && values_ptr == 0 {
+            fail .InvalidData { what: "column $c missing values buffer" }
+        }
+        if valid_ptr != 0 && valid_len < need_bm {
+            fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+        }
+        return n_rows * pk.byte_width() + (if valid_ptr != 0 { need_bm } else { 0 })
+    }
+    match kind {
+        4 => {
+            if !allow_flat { fail .InvalidData { what: "column $c returned flat String when flat batches are disabled" } }
+            if !is_string_dtype(exp.data_type) {
+                fail .InvalidData { what: "column $c returned flat String for expected type ${exp.data_type}" }
+            }
+            if offsets_len < n_rows + 1 {
+                fail .InvalidData { what: "column $c offsets_len $offsets_len < n_rows + 1 (${n_rows + 1})" }
+            }
+            if offsets_ptr == 0 { fail .InvalidData { what: "column $c missing offsets buffer" } }
+            if valid_ptr != 0 && valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            if n_rows == 0 {
+                let first: [u32; 1] = [0u32; 1]
+                let _ = CallApi.copy_u32_in(mut first, offsets_ptr, 4)
+                if first[0].to_u64() > bytes_len {
+                    fail .InvalidData { what: "column $c flat String offset ${first[0]} exceeds bytes_len $bytes_len" }
+                }
+            }
+            (n_rows + 1) * 4 + bytes_len + (if valid_ptr != 0 { need_bm } else { 0 })
+        }
+        5 => {
+            if !allow_flat { fail .InvalidData { what: "column $c returned flat DictString when flat batches are disabled" } }
+            if !is_string_dtype(exp.data_type) {
+                fail .InvalidData { what: "column $c returned flat DictString for expected type ${exp.data_type}" }
+            }
+            if codes_len < n_rows {
+                fail .InvalidData { what: "column $c codes_len $codes_len < n_rows $n_rows" }
+            }
+            if n_rows > 0 && codes_ptr == 0 { fail .InvalidData { what: "column $c missing codes buffer" } }
+            if valid_ptr != 0 && valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            if offsets_ptr == 0 {
+                // Worker-local dictionary reuse: dict_id must be nonzero and match the dictionary
+                // this same worker last received for this column.
+                if dict_id == 0 || dict_cache.dict_id != dict_id {
+                    fail .InvalidData { what: "column $c flat DictString reuse references unknown dict_id $dict_id" }
+                }
+                return n_rows * 4 + (if valid_ptr != 0 { need_bm } else { 0 })
+            }
+            if offsets_len == 0 {
+                fail .InvalidData { what: "column $c flat DictString has empty dict_offsets" }
+            }
+            let dict_len: u64 = offsets_len - 1
+            let already_loaded: bool = dict_id != 0 && dict_cache.dict_id == dict_id && dict_cache.dict_len == dict_len
+            if !already_loaded {
+                dict_cache.saved_offsets.clear()
+                dict_cache.saved_bytes.clear()
+                dict_cache.map.clear()
+                dict_cache.dict_id = dict_id
+                dict_cache.dict_len = dict_len
+                dict_cache.table_gen = 0
+                dict_cache.has_one_of = false
+                // On a 0-row batch, fill_chunk does not run: still validate offsets monotonically,
+                // and only snapshot into saved_* when dict_id != 0 so a later offsets == NULL reuse works.
+                if n_rows == 0 {
+                    let dict_offs: Vec<u32> = Vec.filled<u32>(dict_len + 1, 0)
+                    let _ = CallApi.copy_u32_in(mut dict_offs, offsets_ptr, (dict_len + 1) * 4)
+                    let prev: u32 = 0
+                    for i in 0..dict_len + 1 {
+                        let cur: u32 = dict_offs[i]
+                        if i > 0 && cur < prev {
+                            fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets ($cur < $prev at $i)" }
+                        }
+                        prev = cur
+                    }
+                    let total_b: u64 = dict_offs[dict_len].to_u64()
+                    if total_b > bytes_len {
+                        fail .InvalidData { what: "column $c flat DictString end offset $total_b exceeds bytes_len $bytes_len" }
+                    }
+                    if total_b > 0 && bytes_ptr == 0 {
+                        fail .InvalidData { what: "column $c missing dict_bytes buffer" }
+                    }
+                    if dict_id != 0 {
+                        let dict_bytes: Vec<u8> = Vec.filled<u8>(total_b, 0)
+                        if total_b > 0 { let _ = CallApi.copy_u8_in(mut dict_bytes, bytes_ptr, total_b) }
+                        dict_cache.saved_offsets = [o.to_u64() for o in dict_offs]
+                        dict_cache.saved_bytes = move dict_bytes
+                    }
+                }
+            }
+            n_rows * 4 + (dict_len + 1) * 4 + bytes_len + (if valid_ptr != 0 { need_bm } else { 0 })
+        }
+        15 => {
+            if !allow_flat { fail .InvalidData { what: "column $c returned flat StringView when flat batches are disabled" } }
+            if !is_string_dtype(exp.data_type) {
+                fail .InvalidData { what: "column $c returned flat StringView for expected type ${exp.data_type}" }
+            }
+            if values_len < n_rows {
+                fail .InvalidData { what: "column $c StringView values_len $values_len < n_rows $n_rows" }
+            }
+            if n_rows > 0 && values_ptr == 0 { fail .InvalidData { what: "column $c missing StringView views buffer" } }
+            if valid_ptr != 0 && valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            load_view_buffers(c, "StringView", data_bufs_ptr, data_lens_ptr, n_data_bufs, mut view_ptrs, mut view_lens)?
+            n_rows * 16 + (if valid_ptr != 0 { need_bm } else { 0 })
+        }
+        16 => {
+            if !allow_flat { fail .InvalidData { what: "column $c returned flat DictStringView when flat batches are disabled" } }
+            if !is_string_dtype(exp.data_type) {
+                fail .InvalidData { what: "column $c returned flat DictStringView for expected type ${exp.data_type}" }
+            }
+            if codes_len < n_rows {
+                fail .InvalidData { what: "column $c codes_len $codes_len < n_rows $n_rows" }
+            }
+            if n_rows > 0 && codes_ptr == 0 { fail .InvalidData { what: "column $c missing codes buffer" } }
+            if valid_ptr != 0 && valid_len < need_bm {
+                fail .InvalidData { what: "column $c valid_len $valid_len < required $need_bm" }
+            }
+            if values_ptr == 0 {
+                if dict_id == 0 || dict_cache.dict_id != dict_id {
+                    fail .InvalidData { what: "column $c flat DictStringView reuse references unknown dict_id $dict_id" }
+                }
+                return n_rows * 4 + (if valid_ptr != 0 { need_bm } else { 0 })
+            }
+            load_view_buffers(c, "DictStringView", data_bufs_ptr, data_lens_ptr, n_data_bufs, mut view_ptrs, mut view_lens)?
+            let dict_len: u64 = values_len
+            let already_loaded: bool = dict_id != 0 && dict_cache.dict_id == dict_id && dict_cache.dict_len == dict_len
+            if !already_loaded {
+                dict_cache.saved_offsets.clear()
+                dict_cache.saved_bytes.clear()
+                dict_cache.map.clear()
+                dict_cache.dict_id = dict_id
+                dict_cache.dict_len = dict_len
+                dict_cache.table_gen = 0
+                dict_cache.has_one_of = false
+                if n_rows == 0 && dict_len > 0 {
+                    // Validate all views on a 0-row batch; only snapshot into saved_* when dict_id != 0.
+                    let n_bufs: u64 = view_ptrs.len()
+                    let vbuf: Vec<u8> = Vec.filled<u8>(std.num.min(parquet.BATCH, dict_len) * 16, 0)
+                    let sbuf: Vec<u8> = []
+                    let offs: Vec<u64> = if dict_id != 0 { Vec.with_capacity<u64>(dict_len + 1) } else { [] }
+                    let saved: Vec<u8> = []
+                    if dict_id != 0 { offs.push(0u64) }
+                    let pos: u64 = 0
+                    while pos < dict_len {
+                        let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                        let _ = CallApi.copy_u8_in(mut vbuf, values_ptr + pos * 16, step * 16)
+                        for i in 0..step {
+                            let voff: u64 = i * 16
+                            let len_i: i32 = std.bytes.load_i32_le(vbuf, voff)
+                            if len_i < 0 {
+                                fail .InvalidData { what: "column $c DictStringView has negative length $len_i at entry ${pos + i}" }
+                            }
+                            let slen: u64 = len_i.to_u64()
+                            if slen <= 12 {
+                                if dict_id != 0 {
+                                    saved.push_bytes(vbuf[voff + 4..voff + 4 + slen])
+                                    offs.push(saved.len())
+                                }
+                            } else {
+                                let bi_i: i32 = std.bytes.load_i32_le(vbuf, voff + 8)
+                                let boff_i: i32 = std.bytes.load_i32_le(vbuf, voff + 12)
+                                if bi_i < 0 || bi_i.to_u64() >= n_bufs {
+                                    fail .InvalidData { what: "column $c DictStringView buffer_index $bi_i out of bounds (n_data_buffers=$n_bufs) at entry ${pos + i}" }
+                                }
+                                if boff_i < 0 {
+                                    fail .InvalidData { what: "column $c DictStringView negative offset $boff_i at entry ${pos + i}" }
+                                }
+                                let bi: u64 = bi_i.to_u64()
+                                let boff: u64 = boff_i.to_u64()
+                                let blen: u64 = view_lens[bi]
+                                if boff > blen || slen > blen - boff {
+                                    fail .InvalidData { what: "column $c DictStringView span [$boff..${boff + slen}) exceeds buffer $bi length $blen at entry ${pos + i}" }
+                                }
+                                if dict_id != 0 {
+                                    if sbuf.len() < slen { sbuf = Vec.filled<u8>(slen, 0) }
+                                    let _ = CallApi.copy_u8_in(mut sbuf, view_ptrs[bi] + boff, slen)
+                                    saved.push_bytes(sbuf[0..slen])
+                                    offs.push(saved.len())
+                                }
+                            }
+                        }
+                        pos += step
+                    }
+                    if dict_id != 0 {
+                        dict_cache.saved_offsets = move offs
+                        dict_cache.saved_bytes = move saved
+                    }
+                }
+            }
+            n_rows * 4 + dict_len * 16 + (if valid_ptr != 0 { need_bm } else { 0 })
+        }
+        other => fail .InvalidData { what: "column $c returned unknown ib_rs_batch_col kind $other" },
+    }
+}
+
+/// Writes the id of each dictionary code to `out`. Returns the first row whose code lies outside `map`.
+/// A function of its own: inside `consume_flat_chunk` the compiler reloads every vector header per row.
+@inline(never)
+@overflow(wrap)
+priv fn map_codes(codes: [u32], map: [u32], mut out: Vec<u32>) -> Option<u64> {
+    let n: u64 = map.len()
+    for r in 0..codes.len() {
+        let code: u64 = codes[r].to_u64()
+        if code >= n { return .Some(r) }
+        out[r] = map[code]
+    }
+    .None
+}
+
+/// `map_codes` for columns with NULLs or an IN list: rows that fail the list are cleared in `sel`.
+@inline(never)
+@overflow(wrap)
+priv fn map_codes_masked(
+    codes: [u32],
+    map: [u32],
+    bitmap: [u8],
+    has_valid: bool,
+    bit_shift: u64,
+    has_one_of: bool,
+    mut out: Vec<u32>,
+    mut sel: Vec<u64>,
+) -> Option<u64> {
+    let n: u64 = map.len()
+    for r in 0..codes.len() {
+        let id: u32 = parquet.NULL_ID
+        if !has_valid || (bitmap[(bit_shift + r) / 8] >> ((bit_shift + r) % 8).to_u8()) & 1 != 0 {
+            let code: u64 = codes[r].to_u64()
+            if code >= n { return .Some(r) }
+            id = map[code]
+        }
+        out[r] = id
+        if has_one_of && id == parquet.NULL_ID { rowsource.clear_sel_bit(mut sel, r) }
+    }
+    .None
+}
+
+/// Consumes slice `[start..start + chunk)` of one live flat column directly from the library's
+/// C pointers into `sel`, `ints`, `high`, `ids`, `has_nulls`, `valid`, and `tables[c]`.
+@overflow(wrap)
+priv fn consume_flat_chunk(
+    head: [u64; 15],
+    c: u64,
+    exp: arrow.Field,
+    target: rowsource.ColTarget,
+    start: u64,
+    chunk: u64,
+    table_gen: u64,
+    mut dict_cache: rowsource.WorkerDictCache,
+    view_ptrs: [u64],
+    view_lens: [u64],
+    mut scratch_u32: Vec<u32>,
+    mut scratch_bytes: Vec<u8>,
+    mut scratch_str: Vec<u8>,
+    mut scratch_bm: Vec<u8>,
+    mut sel: Vec<u64>,
+    mut ints: Vec<Vec<i64>>,
+    mut high: Vec<Vec<i64>>,
+    mut ids: Vec<Vec<u32>>,
+    mut has_nulls: Vec<bool>,
+    mut valid: Vec<Vec<u64>>,
+    mut tables: Vec<parquet.StrTable>,
+) needs { CallApi } fails { rowsource.Error } {
+    let kind: u32 = (head[0] & 0xffff_ffffu64).to_u32()
+    let valid_ptr: u64 = head[1]
+    let values_ptr: u64 = head[3]
+    let offsets_ptr: u64 = head[5]
+    let bytes_ptr: u64 = head[7]
+    let bytes_len: u64 = head[8]
+    let codes_ptr: u64 = head[9]
+    let has_one_of: bool = target.one_of.len() > 0
+    has_nulls[c] = false
+
+    let bit_shift: u64 = start % 8
+    if valid_ptr != 0 {
+        let need_bm: u64 = (bit_shift + chunk + 7) / 8
+        let _ = CallApi.copy_u8_in(mut scratch_bm, valid_ptr + start / 8, need_bm)
+    }
+
+    if flat_prim_from_code(kind) is .Some(pk) {
+        let has_null: bool = false
+        if valid_ptr != 0 {
+            rowsource.ensure_valid_words(mut valid, c)
+            has_null = rowsource.fill_valid_from_bytes(scratch_bm, bit_shift, chunk, mut valid[c])
+            has_nulls[c] = has_null
+        }
+        // Direct zero-scratch memcpy straight into `ints[c]` for native 8-byte unscaled types.
+        if (kind == 2 || kind == 3) && (exp.data_type is .Int64 | .Float64 | .Time64 { unit: .Microsecond | .Nanosecond } | .Timestamp { unit: .Microsecond | .Nanosecond, .. }) {
+            let _ = CallApi.copy_i64_in(mut ints[c], values_ptr + start * 8, chunk * 8)
+            return
+        }
+        let width: u64 = pk.byte_width()
+        let nbytes: u64 = chunk * width
+        let _ = CallApi.copy_u8_in(mut scratch_bytes, values_ptr + start * width, nbytes)
+        if target.wide { rowsource.ensure_high_words(mut high, c) }
+        rowsource.fill_prim_bytes(exp.data_type, scratch_bytes, 0, chunk, rowsource.PrimFlags { wide: target.wide, has_null: has_null }, valid[c], mut ints[c], mut high[c])?
+        return
+    }
+    match kind {
+        4 => {
+            let _ = CallApi.copy_u32_in(mut scratch_u32, offsets_ptr + start * 4, (chunk + 1) * 4)
+            let prev: u32 = scratch_u32[0]
+            for i in 1..chunk + 1 {
+                let cur: u32 = scratch_u32[i]
+                if cur < prev {
+                    fail .InvalidData { what: "column $c flat String has non-monotonic offsets ($cur < $prev at ${start + i})" }
+                }
+                prev = cur
+            }
+            let base_off: u64 = scratch_u32[0].to_u64()
+            let end_off: u64 = prev.to_u64()
+            if end_off > bytes_len {
+                fail .InvalidData { what: "column $c flat String end offset $end_off exceeds bytes_len $bytes_len" }
+            }
+            let span: u64 = end_off - base_off
+            if span > 0 {
+                if bytes_ptr == 0 { fail .InvalidData { what: "column $c missing string bytes buffer" } }
+                if scratch_bytes.len() < span { scratch_bytes = Vec.filled<u8>(span, 0) }
+                let _ = CallApi.copy_u8_in(mut scratch_bytes, bytes_ptr + base_off, span)
+            }
+            if valid_ptr == 0 && !has_one_of {
+                for r in 0..chunk {
+                    let lo: u64 = scratch_u32[r].to_u64() - base_off
+                    let hi: u64 = scratch_u32[r + 1].to_u64() - base_off
+                    ids[c][r] = rowsource.intern_bytes(mut tables[c], scratch_bytes[lo..hi])
+                }
+            } else {
+                for r in 0..chunk {
+                    let ok: bool = valid_ptr == 0 || ((scratch_bm[(bit_shift + r) / 8] >> ((bit_shift + r) % 8).to_u8()) & 1 != 0)
+                    if !ok {
+                        ids[c][r] = parquet.NULL_ID
+                        if has_one_of { rowsource.clear_sel_bit(mut sel, r) }
+                    } else {
+                        let lo: u64 = scratch_u32[r].to_u64() - base_off
+                        let hi: u64 = scratch_u32[r + 1].to_u64() - base_off
+                        if has_one_of {
+                            match rowsource.find_one_of(target.one_of, scratch_bytes[lo..hi]) {
+                                .Some(idx) => { ids[c][r] = idx }
+                                .None => {
+                                    ids[c][r] = parquet.NULL_ID
+                                    rowsource.clear_sel_bit(mut sel, r)
+                                }
+                            }
+                        } else {
+                            ids[c][r] = rowsource.intern_bytes(mut tables[c], scratch_bytes[lo..hi])
+                        }
+                    }
+                }
+            }
+        }
+        5 => {
+            let dict_len: u64 = dict_cache.dict_len
+            let need_intern: bool = if has_one_of {
+                !dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            } else {
+                dict_cache.table_gen != table_gen || dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            }
+            if need_intern {
+                dict_cache.map.clear()
+                if offsets_ptr != 0 {
+                    // Validate offsets monotonically and intern straight from the live library
+                    // buffers in bounded blocks without copying the whole dictionary.
+                    if dict_len == 0 {
+                        let first: [u32; 1] = [0u32; 1]
+                        let _ = CallApi.copy_u32_in(mut first, offsets_ptr, 4)
+                        if first[0].to_u64() > bytes_len {
+                            fail .InvalidData { what: "column $c flat DictString end offset ${first[0]} exceeds bytes_len $bytes_len" }
+                        }
+                    } else {
+                        let pos: u64 = 0
+                        let prev_end: u32 = 0
+                        while pos < dict_len {
+                            let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                            let _ = CallApi.copy_u32_in(mut scratch_u32, offsets_ptr + pos * 4, (step + 1) * 4)
+                            if pos > 0 && scratch_u32[0] < prev_end {
+                                fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets (${scratch_u32[0]} < $prev_end at $pos)" }
+                            }
+                            let prev: u32 = scratch_u32[0]
+                            for i in 1..step + 1 {
+                                let cur: u32 = scratch_u32[i]
+                                if cur < prev {
+                                    fail .InvalidData { what: "column $c flat DictString has non-monotonic dict_offsets ($cur < $prev at ${pos + i})" }
+                                }
+                                prev = cur
+                            }
+                            let base_off: u64 = scratch_u32[0].to_u64()
+                            let end_off: u64 = prev.to_u64()
+                            if end_off > bytes_len {
+                                fail .InvalidData { what: "column $c flat DictString end offset $end_off exceeds bytes_len $bytes_len" }
+                            }
+                            let span: u64 = end_off - base_off
+                            if span > 0 {
+                                if bytes_ptr == 0 { fail .InvalidData { what: "column $c missing dict_bytes buffer" } }
+                                if scratch_bytes.len() < span { scratch_bytes = Vec.filled<u8>(span, 0) }
+                                let _ = CallApi.copy_u8_in(mut scratch_bytes, bytes_ptr + base_off, span)
+                            }
+                            for i in 0..step {
+                                let lo: u64 = scratch_u32[i].to_u64() - base_off
+                                let hi: u64 = scratch_u32[i + 1].to_u64() - base_off
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, scratch_bytes[lo..hi]) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], scratch_bytes[lo..hi]))
+                                }
+                            }
+                            prev_end = prev
+                            pos += step
+                        }
+                    }
+                } else {
+                    // Reused dictionary (offsets == NULL) after a drop_outgrown table clear:
+                    // re-intern from the snapshot captured by before_table_drop.
+                    if dict_cache.saved_offsets.len() != dict_len + 1 {
+                        fail .InvalidData { what: "column $c flat DictString reuse missing saved dictionary for dict_id ${dict_cache.dict_id}" }
+                    }
+                    for d in 0..dict_len {
+                        let lo: u64 = dict_cache.saved_offsets[d]
+                        let hi: u64 = dict_cache.saved_offsets[d + 1]
+                        if has_one_of {
+                            dict_cache.map.push(rowsource.find_one_of(target.one_of, dict_cache.saved_bytes[lo..hi]) ?? parquet.NULL_ID)
+                        } else {
+                            dict_cache.map.push(rowsource.intern_bytes(mut tables[c], dict_cache.saved_bytes[lo..hi]))
+                        }
+                    }
+                }
+                dict_cache.table_gen = table_gen
+                dict_cache.has_one_of = has_one_of
+            }
+            let _ = CallApi.copy_u32_in(mut scratch_u32, codes_ptr + start * 4, chunk * 4)
+            let bad: Option<u64> = if valid_ptr == 0 && !has_one_of {
+                map_codes(scratch_u32[0..chunk], dict_cache.map, mut ids[c])
+            } else {
+                map_codes_masked(scratch_u32[0..chunk], dict_cache.map, scratch_bm, valid_ptr != 0, bit_shift, has_one_of, mut ids[c], mut sel)
+            }
+            if bad is .Some(r) {
+                fail .InvalidData { what: "column $c flat DictString code ${scratch_u32[r]} at row ${start + r} >= dict_len $dict_len" }
+            }
+        }
+        15 => {
+            let n_bufs: u64 = view_ptrs.len()
+            let need_v: u64 = chunk * 16
+            if scratch_bytes.len() < need_v { scratch_bytes = Vec.filled<u8>(need_v, 0) }
+            let _ = CallApi.copy_u8_in(mut scratch_bytes, values_ptr + start * 16, need_v)
+            for r in 0..chunk {
+                let ok: bool = valid_ptr == 0 || ((scratch_bm[(bit_shift + r) / 8] >> ((bit_shift + r) % 8).to_u8()) & 1 != 0)
+                if !ok {
+                    ids[c][r] = parquet.NULL_ID
+                    if has_one_of { rowsource.clear_sel_bit(mut sel, r) }
+                    continue
+                }
+                let voff: u64 = r * 16
+                let len_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff)
+                if len_i < 0 {
+                    fail .InvalidData { what: "column $c StringView has negative length $len_i at row ${start + r}" }
+                }
+                let slen: u64 = len_i.to_u64()
+                if slen <= 12 {
+                    let s: [u8] = scratch_bytes[voff + 4..voff + 4 + slen]
+                    if has_one_of {
+                        match rowsource.find_one_of(target.one_of, s) {
+                            .Some(idx) => { ids[c][r] = idx }
+                            .None => {
+                                ids[c][r] = parquet.NULL_ID
+                                rowsource.clear_sel_bit(mut sel, r)
+                            }
+                        }
+                    } else {
+                        ids[c][r] = rowsource.intern_bytes(mut tables[c], s)
+                    }
+                } else {
+                    let bi_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 8)
+                    let boff_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 12)
+                    if bi_i < 0 || bi_i.to_u64() >= n_bufs {
+                        fail .InvalidData { what: "column $c StringView buffer_index $bi_i out of bounds (n_data_buffers=$n_bufs) at row ${start + r}" }
+                    }
+                    if boff_i < 0 {
+                        fail .InvalidData { what: "column $c StringView negative offset $boff_i at row ${start + r}" }
+                    }
+                    let bi: u64 = bi_i.to_u64()
+                    let boff: u64 = boff_i.to_u64()
+                    let blen: u64 = view_lens[bi]
+                    if boff > blen || slen > blen - boff {
+                        fail .InvalidData { what: "column $c StringView span [$boff..${boff + slen}) exceeds buffer $bi length $blen at row ${start + r}" }
+                    }
+                    if scratch_str.len() < slen { scratch_str = Vec.filled<u8>(std.num.max(slen, 4096), 0) }
+                    let _ = CallApi.copy_u8_in(mut scratch_str, view_ptrs[bi] + boff, slen)
+                    let s: [u8] = scratch_str[0..slen]
+                    if has_one_of {
+                        match rowsource.find_one_of(target.one_of, s) {
+                            .Some(idx) => { ids[c][r] = idx }
+                            .None => {
+                                ids[c][r] = parquet.NULL_ID
+                                rowsource.clear_sel_bit(mut sel, r)
+                            }
+                        }
+                    } else {
+                        ids[c][r] = rowsource.intern_bytes(mut tables[c], s)
+                    }
+                }
+            }
+        }
+        16 => {
+            let dict_len: u64 = dict_cache.dict_len
+            let need_intern: bool = if has_one_of {
+                !dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            } else {
+                dict_cache.table_gen != table_gen || dict_cache.has_one_of || dict_cache.map.len() != dict_len
+            }
+            if need_intern {
+                dict_cache.map.clear()
+                if values_ptr != 0 {
+                    let n_bufs: u64 = view_ptrs.len()
+                    let pos: u64 = 0
+                    while pos < dict_len {
+                        let step: u64 = std.num.min(parquet.BATCH, dict_len - pos)
+                        let need_v: u64 = step * 16
+                        if scratch_bytes.len() < need_v { scratch_bytes = Vec.filled<u8>(need_v, 0) }
+                        let _ = CallApi.copy_u8_in(mut scratch_bytes, values_ptr + pos * 16, need_v)
+                        for i in 0..step {
+                            let voff: u64 = i * 16
+                            let len_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff)
+                            if len_i < 0 {
+                                fail .InvalidData { what: "column $c DictStringView has negative length $len_i at entry ${pos + i}" }
+                            }
+                            let slen: u64 = len_i.to_u64()
+                            if slen <= 12 {
+                                let s: [u8] = scratch_bytes[voff + 4..voff + 4 + slen]
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, s) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], s))
+                                }
+                            } else {
+                                let bi_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 8)
+                                let boff_i: i32 = std.bytes.load_i32_le(scratch_bytes, voff + 12)
+                                if bi_i < 0 || bi_i.to_u64() >= n_bufs {
+                                    fail .InvalidData { what: "column $c DictStringView buffer_index $bi_i out of bounds (n_data_buffers=$n_bufs) at entry ${pos + i}" }
+                                }
+                                if boff_i < 0 {
+                                    fail .InvalidData { what: "column $c DictStringView negative offset $boff_i at entry ${pos + i}" }
+                                }
+                                let bi: u64 = bi_i.to_u64()
+                                let boff: u64 = boff_i.to_u64()
+                                let blen: u64 = view_lens[bi]
+                                if boff > blen || slen > blen - boff {
+                                    fail .InvalidData { what: "column $c DictStringView span [$boff..${boff + slen}) exceeds buffer $bi length $blen at entry ${pos + i}" }
+                                }
+                                if scratch_str.len() < slen { scratch_str = Vec.filled<u8>(std.num.max(slen, 4096), 0) }
+                                let _ = CallApi.copy_u8_in(mut scratch_str, view_ptrs[bi] + boff, slen)
+                                let s: [u8] = scratch_str[0..slen]
+                                if has_one_of {
+                                    dict_cache.map.push(rowsource.find_one_of(target.one_of, s) ?? parquet.NULL_ID)
+                                } else {
+                                    dict_cache.map.push(rowsource.intern_bytes(mut tables[c], s))
+                                }
+                            }
+                        }
+                        pos += step
+                    }
+                } else {
+                    if dict_cache.saved_offsets.len() != dict_len + 1 {
+                        fail .InvalidData { what: "column $c flat DictStringView reuse missing saved dictionary for dict_id ${dict_cache.dict_id}" }
+                    }
+                    for d in 0..dict_len {
+                        let lo: u64 = dict_cache.saved_offsets[d]
+                        let hi: u64 = dict_cache.saved_offsets[d + 1]
+                        if has_one_of {
+                            dict_cache.map.push(rowsource.find_one_of(target.one_of, dict_cache.saved_bytes[lo..hi]) ?? parquet.NULL_ID)
+                        } else {
+                            dict_cache.map.push(rowsource.intern_bytes(mut tables[c], dict_cache.saved_bytes[lo..hi]))
+                        }
+                    }
+                }
+                dict_cache.table_gen = table_gen
+                dict_cache.has_one_of = has_one_of
+            }
+            let _ = CallApi.copy_u32_in(mut scratch_u32, codes_ptr + start * 4, chunk * 4)
+            let bad: Option<u64> = if valid_ptr == 0 && !has_one_of {
+                map_codes(scratch_u32[0..chunk], dict_cache.map, mut ids[c])
+            } else {
+                map_codes_masked(scratch_u32[0..chunk], dict_cache.map, scratch_bm, valid_ptr != 0, bit_shift, has_one_of, mut ids[c], mut sel)
+            }
+            if bad is .Some(r) {
+                fail .InvalidData { what: "column $c flat DictStringView code ${scratch_u32[r]} at row ${start + r} >= dict_len $dict_len" }
+            }
+        }
+        other => fail .InvalidData { what: "column $c unknown flat kind $other" },
+    }
+}
+
+/// Control-plane call frame passed synchronously on the same OS thread through `on_rs_enter`
+/// (used only for `open`, `describe`, and `scan`; never on per-batch/per-read hot paths).
+priv enum RsReq {
+    Open { source: rowsource.SourceId, host: rowsource.HostSpec, urls: Vec<str>, options: Vec<(str, str)> }
+    Describe { source: rowsource.SourceId, job: u64 }
+    Scan { source: rowsource.SourceId, table_job: u64, req: rowsource.ScanRequest }
+}
+
+priv enum RsResp {
+    Open(Result<u64, rowsource.Error>)
+    Describe(Result<(Vec<arrow.Field>, rowsource.Estimate), rowsource.Error>)
+    Scan(Result<(u64, rowsource.ScanReply), rowsource.Error>)
+}
+
+priv struct RsFrame {
+    priv req: Option<RsReq>,
+    priv resp: Option<RsResp> = .None,
+}
+
+/// Synchronous same-thread trampoline for control-plane calls (`open`, `describe`, `scan`).
+@c_fn("iceblood_ext_rs_enter")
+pub fn on_rs_enter(key: u64) -> u64 {
+    provide { std.Unsafe } {
+        provide { CallApi } {
+            let tag = std.hot.box_key<RsFrame>()
+            if std.hot.try_box_lease<RsFrame>(key, tag) is .Claimed(pair) {
+                let (lease, frame) = move pair
+                let req: Option<RsReq> = std.mem.replace<Option<RsReq>>(mut frame.req, .None)
+                if move req is .Some(r) {
+                    let ans: RsResp = match move r {
+                        .Open { source, host, urls, options } => .Open(try rs_open_impl(source, host, urls, options)),
+                        .Describe { source, job } => .Describe(try rs_describe_impl(source, job)),
+                        .Scan { source, table_job, req } => .Scan(try rs_scan_impl(source, table_job, req)),
+                    }
+                    frame.resp = .Some(move ans)
+                }
+                std.hot.box_restore(move lease, move frame)
+            }
+        }
+    }
+    0
+}
+
+priv fn run_rs_frame(move req: RsReq) -> Option<RsResp> needs { CallApi } {
+    let key: u64 = match std.hot.try_box_new<RsFrame>(RsFrame { req: .Some(move req) }) {
+        .Ok(k) => k,
+        .Err(_) => return .None,
+    }
+    let _ = CallApi.rs_enter_call(CallApi.rs_enter_fn().raw(), key)
+    let done: RsFrame = std.hot.box_into_inner<RsFrame>(key)
+    move done.resp
+}
+
+/// Direct per-worker `rowsource.Runtime` layer for native `IB_ROW_SOURCE` extensions.
+pub layer RowSourceRuntime: rowsource.Runtime needs { CallApi } {
+    fn open(source: rowsource.SourceId, host: rowsource.HostSpec, urls: Vec<str>, options: Vec<(str, str)>) -> u64 fails { rowsource.Error } {
+        match move run_rs_frame(.Open { source, host, urls: urls.clone(), options: options.clone() }) {
+            .Some(.Open(r)) => r?,
+            _ => fail .Source { what: "out of handles calling native row source open" },
+        }
+    }
+
+    fn describe(source: rowsource.SourceId, job: u64) -> (Vec<arrow.Field>, rowsource.Estimate) fails { rowsource.Error } {
+        match move run_rs_frame(.Describe { source, job }) {
+            .Some(.Describe(r)) => r?,
+            _ => fail .Source { what: "out of handles calling native row source describe" },
+        }
+    }
+
+    fn scan(source: rowsource.SourceId, table_job: u64, req: rowsource.ScanRequest) -> (u64, rowsource.ScanReply) fails { rowsource.Error } {
+        match move run_rs_frame(.Scan { source, table_job, req: req.clone() }) {
+            .Some(.Scan(r)) => r?,
+            _ => fail .Source { what: "out of handles calling native row source scan" },
+        }
+    }
+
+    fn step_open(_source: rowsource.SourceId, job: u64) -> rowsource.OpenStep fails { rowsource.Error } {
+        if job == 0 { fail .InvalidData { what: "null open job handle" } }
+        let hj: [u64; 16] = load_host_job(job)
+        let err_buf: [u8; 512] = [0u8; 512]
+        match CallApi.rs_step_open_buf(hj[HJ_STEP_OPEN], hj[HJ_CJOB], mut err_buf) {
+            2 => .More,
+            3 => .Wait,
+            4 => .Done,
+            0 => fail .Source { what: err_from_buf(err_buf) },
+            other => fail .InvalidData { what: "row source step_open returned invalid code $other" },
+        }
+    }
+
+    fn step_scan(_source: rowsource.SourceId, job: u64, worker: u32, expected: [arrow.Field], allow_flat: bool) -> rowsource.ScanStep fails { rowsource.Error } {
+        if job == 0 { fail .InvalidData { what: "null scan job handle" } }
+        let hj: [u64; 16] = load_host_job(job)
+        if hj[HJ_TAG] != HJ_TAG_SCAN { fail .InvalidData { what: "step_scan called on non-scan job handle" } }
+        let w: u64 = worker.to_u64()
+        if w >= hj[HJ_WORKERS] { fail .InvalidData { what: "worker $worker >= max_workers ${hj[HJ_WORKERS]}" } }
+        let n_cols: u64 = expected.len()
+        if n_cols != hj[HJ_NCOLS] { fail .InvalidData { what: "expected col_count $n_cols != scan col_count ${hj[HJ_NCOLS]}" } }
+
+        let block: u64 = load_u64_raw(hj[HJ_BLOCKS] + w * 8)
+        let arrow_key: u64 = load_u64_raw(hj[HJ_ARROW_KEYS] + w * 8)
+        let state_key: u64 = load_u64_raw(hj[HJ_STATE_KEYS] + w * 8)
+        let off_err: u64 = RS_BATCH_BYTES
+        let off_cols: u64 = off_err + CALL_ERROR_BYTES
+        let cols_ptr: u64 = if n_cols > 0 { block + off_cols } else { 0 }
+        let _ = CallApi.zero_mem(block, 0, off_cols + n_cols * RS_BATCH_COL_BYTES)
+        let batch_init: [u64; 8] = [RS_BATCH_BYTES, 0u64, n_cols, RS_BATCH_COL_BYTES, cols_ptr, 0u64, 0u64, 0u64]
+        let _ = CallApi.copy_u64_out(block, batch_init, RS_BATCH_BYTES)
+
+        let rc: i32 = CallApi.rs_step_scan(hj[HJ_STEP_SCAN], hj[HJ_CJOB], worker, if allow_flat { 1u8 } else { 0u8 }, block, block + off_err)
+        if rc != 1 {
+            release_worker_block(block, cols_ptr, n_cols)
+            return match rc {
+                2 => .More,
+                3 => .Wait,
+                4 => .Done,
+                0 => {
+                    let err_buf: [u8; 512] = [0u8; 512]
+                    let _ = CallApi.copy_u8_in(mut err_buf, block + off_err, CALL_ERROR_BYTES)
+                    fail .Source { what: err_from_buf(err_buf) }
+                }
+                other => fail .InvalidData { what: "row source step_scan returned invalid code $other" },
+            }
+        }
+
+        let b: [u64; 8] = [0u64; 8]
+        let _ = CallApi.copy_u64_in(mut b, block, RS_BATCH_BYTES)
+        let n_rows: u64 = b[1]
+        let b_cols: u64 = b[2]
+        let b_bytes: u64 = b[5]
+        if b_cols != n_cols {
+            release_worker_block(block, cols_ptr, n_cols)
+            fail .InvalidData { what: "row source batch col_count $b_cols != expected $n_cols" }
+        }
+        if n_rows > RS_MAX_ROWS {
+            release_worker_block(block, cols_ptr, n_cols)
+            fail .InvalidData { what: "row source batch n_rows $n_rows exceeds limit $RS_MAX_ROWS" }
+        }
+
+        // Pre-pass: check if any column uses IB_RS_COL_ARROW; import Arrow columns BEFORE
+        // leasing WorkerState so box leases never nest. Zero allocations on pure-flat batches.
+        let has_arrow: bool = for c in 0..n_cols {
+            let cp: u64 = cols_ptr + c * RS_BATCH_COL_BYTES
+            if (load_u64_raw(cp) & 0xffff_ffffu64) == 1 { break true }
+        } else { false }
+        let imported_arrows: Vec<Option<arrow.Array>> = []
+        let est_bytes: u64 = 0
+        if has_arrow {
+            imported_arrows = [.None for _ in 0..n_cols]
+            for c in 0..n_cols {
+                let cp: u64 = cols_ptr + c * RS_BATCH_COL_BYTES
+                if (load_u64_raw(cp) & 0xffff_ffffu64) == 1 {
+                    let res: Result<(arrow.Array, u64), rowsource.Error> = try import_arrow_col_reused(arrow_key, cp, c, n_rows, expected[c])
+                    match move res {
+                        .Ok((arr, cb)) => {
+                            imported_arrows[c] = .Some(move arr)
+                            est_bytes += cb
+                        }
+                        .Err(e) => {
+                            release_worker_block(block, cols_ptr, n_cols)
+                            fail e
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-pass header validation and state setup inside WorkerState.
+        let tag = std.hot.box_key<WorkerState>()
+        let prep_res: Result<u64, rowsource.Error> = match move (std.hot.try_box_lease<WorkerState>(state_key, tag)) {
+            .Claimed(pair) => {
+                let (lease, st) = move pair
+                let r: Result<u64, rowsource.Error> = try {
+                    let flat_bytes: u64 = 0
+                    for c in 0..n_cols {
+                        let cp: u64 = cols_ptr + c * RS_BATCH_COL_BYTES
+                        let h: [u64; 15] = [0u64; 15]
+                        let _ = CallApi.copy_u64_in(mut h, cp, RS_COL_HEAD_BYTES)
+                        st.col_heads[c] = h
+                        st.arrow_dict_gens[c] = 0
+                        let kind: u32 = (h[0] & 0xffff_ffffu64).to_u32()
+                        if kind == 1 {
+                            st.arrows[c] = std.mem.replace<Option<arrow.Array>>(mut imported_arrows[c], .None)
+                        } else {
+                            st.arrows[c] = .None
+                            flat_bytes += prepare_flat_col(h, c, n_rows, expected[c], allow_flat, mut st.dict_caches[c], mut st.view_ptrs[c], mut st.view_lens[c])?
+                        }
+                    }
+                    st.active = true
+                    st.active_rows = n_rows
+                    flat_bytes
+                }
+                if r is .Err(_) {
+                    st.active = false
+                    st.active_rows = 0
+                    for c in 0..n_cols { st.arrows[c] = .None }
+                }
+                std.hot.box_restore(move lease, move st)
+                move r
+            }
+            .Busy | .Invalid => .Err(.Source { what: "worker state unavailable in step_scan" }),
+        }
+        match move prep_res {
+            .Ok(flat_bytes) => {
+                let reported: u64 = if b_bytes > 0 { b_bytes } else { est_bytes + flat_bytes }
+                .Direct { n_rows: n_rows, bytes: reported }
+            }
+            .Err(e) => {
+                release_worker_block(block, cols_ptr, n_cols)
+                fail e
+            }
+        }
+    }
+
+    fn fill_chunk(
+        _source: rowsource.SourceId,
+        job: u64,
+        worker: u32,
+        expected: [arrow.Field],
+        targets: [rowsource.ColTarget],
+        start: u64,
+        chunk: u64,
+        table_gen: u64,
+        mut sel: Vec<u64>,
+        mut ints: Vec<Vec<i64>>,
+        mut high: Vec<Vec<i64>>,
+        mut ids: Vec<Vec<u32>>,
+        mut has_nulls: Vec<bool>,
+        mut valid: Vec<Vec<u64>>,
+        mut tables: Vec<parquet.StrTable>,
+    ) fails { rowsource.Error } {
+        let hj: [u64; 16] = load_host_job(job)
+        let w: u64 = worker.to_u64()
+        let n_cols: u64 = expected.len()
+        let state_key: u64 = load_u64_raw(hj[HJ_STATE_KEYS] + w * 8)
+        let tag = std.hot.box_key<WorkerState>()
+        let res: Result<(), rowsource.Error> = match move (std.hot.try_box_lease<WorkerState>(state_key, tag)) {
+            .Claimed(pair) => {
+                let (lease, st) = move pair
+                let r: Result<(), rowsource.Error> = try {
+                    if !st.active || start + chunk > st.active_rows {
+                        fail .InvalidData { what: "fill_chunk out of bounds for active batch" }
+                    }
+                    for c in 0..n_cols {
+                        let h: [u64; 15] = st.col_heads[c]
+                        let kind: u32 = (h[0] & 0xffff_ffffu64).to_u32()
+                        if kind == 1 {
+                            let .Some(arr) = st.arrows[c] else {
+                                fail .InvalidData { what: "missing Arrow array for column $c" }
+                            }
+                            rowsource.fill_arrow_col(
+                                c,
+                                targets[c],
+                                arr,
+                                start,
+                                chunk,
+                                table_gen,
+                                mut sel,
+                                mut ints,
+                                mut high,
+                                mut ids,
+                                mut has_nulls,
+                                mut valid,
+                                mut tables,
+                                mut st.arrow_dict_maps[c],
+                                mut st.arrow_dict_gens[c],
+                                mut st.nested_buf,
+                            )?
+                        } else {
+                            consume_flat_chunk(
+                                h,
+                                c,
+                                expected[c],
+                                targets[c],
+                                start,
+                                chunk,
+                                table_gen,
+                                mut st.dict_caches[c],
+                                st.view_ptrs[c],
+                                st.view_lens[c],
+                                mut st.scratch_u32,
+                                mut st.scratch_bytes,
+                                mut st.scratch_str,
+                                mut st.scratch_bm,
+                                mut sel,
+                                mut ints,
+                                mut high,
+                                mut ids,
+                                mut has_nulls,
+                                mut valid,
+                                mut tables,
+                            )?
+                        }
+                    }
+                }
+                std.hot.box_restore(move lease, move st)
+                move r
+            }
+            .Busy | .Invalid => .Err(.Source { what: "worker state unavailable in fill_chunk" }),
+        }
+        res?
+    }
+
+    fn end_batch(_source: rowsource.SourceId, job: u64, worker: u32) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        if hj[HJ_TAG] != HJ_TAG_SCAN { return }
+        let w: u64 = worker.to_u64()
+        if w >= hj[HJ_WORKERS] { return }
+        let n_cols: u64 = hj[HJ_NCOLS]
+        let block: u64 = load_u64_raw(hj[HJ_BLOCKS] + w * 8)
+        let state_key: u64 = load_u64_raw(hj[HJ_STATE_KEYS] + w * 8)
+        let off_cols: u64 = RS_BATCH_BYTES + CALL_ERROR_BYTES
+        let cols_ptr: u64 = if n_cols > 0 { block + off_cols } else { 0 }
+        let tag = std.hot.box_key<WorkerState>()
+        if std.hot.try_box_lease<WorkerState>(state_key, tag) is .Claimed(pair) {
+            let (lease, st) = move pair
+            if st.active {
+                st.active = false
+                st.active_rows = 0
+                for c in 0..n_cols {
+                    st.arrows[c] = .None
+                    // Never keep dictionary state across batches when dict_id == 0.
+                    if st.dict_caches[c].dict_id == 0 {
+                        st.dict_caches[c].dict_len = 0
+                        st.dict_caches[c].table_gen = 0
+                        st.dict_caches[c].has_one_of = false
+                        st.dict_caches[c].map.clear()
+                        st.dict_caches[c].saved_offsets.clear()
+                        st.dict_caches[c].saved_bytes.clear()
+                    }
+                }
+                release_worker_block(block, cols_ptr, n_cols)
+            }
+            std.hot.box_restore(move lease, move st)
+        }
+    }
+
+    fn before_table_drop(_source: rowsource.SourceId, job: u64, worker: u32, table_gen: u64, tables: [parquet.StrTable]) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        if hj[HJ_TAG] != HJ_TAG_SCAN { return }
+        let w: u64 = worker.to_u64()
+        if w >= hj[HJ_WORKERS] { return }
+        let state_key: u64 = load_u64_raw(hj[HJ_STATE_KEYS] + w * 8)
+        let tag = std.hot.box_key<WorkerState>()
+        if std.hot.try_box_lease<WorkerState>(state_key, tag) is .Claimed(pair) {
+            let (lease, st) = move pair
+            let n: u64 = std.num.min(tables.len(), st.dict_caches.len())
+            for c in 0..n {
+                if !tables[c].loose { continue }
+                let dc: view rowsource.WorkerDictCache = st.dict_caches[c]
+                if dc.dict_id == 0 || dc.has_one_of || dc.table_gen != table_gen { continue }
+                if dc.saved_offsets.len() == dc.dict_len + 1 || dc.map.len() != dc.dict_len { continue }
+                // Skip if the currently active batch carries live dictionary buffers for column c.
+                let kind: u32 = (st.col_heads[c][0] & 0xffff_ffffu64).to_u32()
+                let has_live_dict: bool = st.active && ((kind == 5 && st.col_heads[c][5] != 0) || (kind == 16 && st.col_heads[c][3] != 0))
+                if has_live_dict { continue }
+                // Snapshot only this worker's reused dictionary from tables[c] before it is cleared.
+                let dlen: u64 = st.dict_caches[c].dict_len
+                let offs: Vec<u64> = Vec.with_capacity<u64>(dlen + 1)
+                let bytes: Vec<u8> = []
+                offs.push(0u64)
+                for d in 0..dlen {
+                    let s: [u8] = tables[c].at(st.dict_caches[c].map[d].to_u64())
+                    bytes.push_bytes(s)
+                    offs.push(bytes.len())
+                }
+                st.dict_caches[c].saved_offsets = move offs
+                st.dict_caches[c].saved_bytes = move bytes
+            }
+            std.hot.box_restore(move lease, move st)
+        }
+    }
+
+    fn next_read(_source: rowsource.SourceId, job: u64) -> Option<rowsource.ReadReq> fails { rowsource.Error } {
+        if job == 0 { fail .InvalidData { what: "null job handle in next_read" } }
+        let hj: [u64; 16] = load_host_job(job)
+        let req_words: [u64; 9] = [RS_READ_REQ_BYTES, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let err_buf: [u8; 512] = [0u8; 512]
+        let rc: i32 = CallApi.rs_next_read_buf(hj[HJ_NEXT_READ], hj[HJ_CJOB], mut req_words, mut err_buf)
+        if rc == 0 { return .None }
+        if rc < 0 { fail .Source { what: err_from_buf(err_buf) } }
+        if rc != 1 { fail .InvalidData { what: "row source next_read returned invalid code $rc" } }
+        let rq_id: u64 = req_words[1]
+        let rq_kind: u32 = (req_words[2] & 0xffff_ffffu64).to_u32()
+        let rq_url_data: u64 = req_words[3]
+        let rq_url_size: u64 = req_words[4]
+        let rq_offset: u64 = req_words[5]
+        let rq_length: u64 = req_words[6]
+        let rq_into: u64 = req_words[7]
+        let rq_into_size: u64 = req_words[8]
+        let kind: rowsource.ReadKind = match rq_kind {
+            1 => .Range,
+            2 => .Suffix,
+            3 => .Size,
+            4 => .Whole,
+            other => fail .InvalidData { what: "row source next_read returned invalid kind $other" },
+        }
+        if rq_url_size == 0 || rq_url_size > RS_MAX_URL_BYTES || rq_url_data == 0 {
+            fail .InvalidData { what: "row source next_read returned invalid url" }
+        }
+        let raw_url: Vec<u8> = Vec.filled<u8>(rq_url_size, 0)
+        let _ = CallApi.copy_u8_in(mut raw_url, rq_url_data, rq_url_size)
+        let url: str = std.text.from_utf8(raw_url) catch { _ => fail .InvalidData { what: "row source next_read url is not valid UTF-8" } }
+        .Some(rowsource.ReadReq { id: rq_id, kind: kind, url: move url, offset: rq_offset, length: rq_length, into: rq_into, into_size: rq_into_size })
+    }
+
+    fn read_fd_into(_source: rowsource.SourceId, _job: u64, raw_fd: i32, offset: u64, into: u64, count: u64) -> Option<u64> {
+        if std.os.target() is .Windows || into == 0 { return .None }
+        if count == 0 { return .Some(0) }
+        let done: u64 = 0
+        while done < count {
+            let step: u64 = std.num.min(count - done, 0x7fff_f000u64)
+            let n: i64 = CallApi.pread_raw(raw_fd, into + done, step, (offset + done).to_i64())
+            if n < 0 { return .None }
+            if n == 0 { break }
+            done += n.to_u64()
+        }
+        .Some(done)
+    }
+
+    fn read_done_direct(_source: rowsource.SourceId, job: u64, id: u64, into: u64, written: u64, status: i32) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, into, written, status)
+    }
+
+    fn read_done_into(_source: rowsource.SourceId, job: u64, id: u64, into: u64, into_size: u64, data: [u8], status: i32) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        if into != 0 {
+            if status != rowsource.IO_OK {
+                CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, into, 0, status)
+                return
+            }
+            if data.len() > into_size {
+                CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, into, 0, rowsource.IO_ERROR)
+                return
+            }
+            if data.len() > 0 {
+                let _ = CallApi.copy_u8_out(into, data, data.len())
+            }
+            CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, into, data.len(), rowsource.IO_OK)
+            return
+        }
+        if data.len() == 0 {
+            CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, 0, 0, status)
+        } else {
+            CallApi.rs_read_done_ptr(hj[HJ_READ_DONE], hj[HJ_CJOB], id, data, data.len(), status)
+        }
+    }
+
+    fn read_done(_source: rowsource.SourceId, job: u64, id: u64, data: [u8], status: i32) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        if data.len() == 0 {
+            CallApi.rs_read_done(hj[HJ_READ_DONE], hj[HJ_CJOB], id, 0, 0, status)
+        } else {
+            CallApi.rs_read_done_ptr(hj[HJ_READ_DONE], hj[HJ_CJOB], id, data, data.len(), status)
+        }
+    }
+
+    fn cancel(_source: rowsource.SourceId, job: u64) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        CallApi.rs_cancel(hj[HJ_CANCEL], hj[HJ_CJOB])
+    }
+
+    fn close(_source: rowsource.SourceId, job: u64) {
+        if job == 0 { return }
+        let hj: [u64; 16] = load_host_job(job)
+        CallApi.rs_close(hj[HJ_CLOSE], hj[HJ_CJOB])
+        if hj[HJ_TAG] == HJ_TAG_SCAN {
+            let n_workers: u64 = hj[HJ_WORKERS]
+            let blocks_ptr: u64 = hj[HJ_BLOCKS]
+            let akeys_ptr: u64 = hj[HJ_ARROW_KEYS]
+            let skeys_ptr: u64 = hj[HJ_STATE_KEYS]
+            for w in 0..n_workers {
+                if blocks_ptr != 0 {
+                    let wb: u64 = load_u64_raw(blocks_ptr + w * 8)
+                    if wb != 0 { CallApi.free_raw(wb) }
+                }
+                if akeys_ptr != 0 {
+                    let ak: u64 = load_u64_raw(akeys_ptr + w * 8)
+                    if ak != 0 {
+                        let slot: WorkerArrowSlot = std.hot.box_into_inner<WorkerArrowSlot>(ak)
+                        for p in slot.temp_allocs { CallApi.free_raw(p) }
+                    }
+                }
+                if skeys_ptr != 0 {
+                    let sk: u64 = load_u64_raw(skeys_ptr + w * 8)
+                    if sk != 0 {
+                        let _ = std.hot.box_into_inner<WorkerState>(sk)
+                    }
+                }
+            }
+            if blocks_ptr != 0 { CallApi.free_raw(blocks_ptr) }
+            if akeys_ptr != 0 { CallApi.free_raw(akeys_ptr) }
+            if skeys_ptr != 0 { CallApi.free_raw(skeys_ptr) }
+        }
+        CallApi.free_raw(job)
+    }
+}
+
+priv fn alloc_open_host_job(rs: NativeRowSource, c_job: u64) -> u64 needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+    let hj: u64 = CallApi.calloc_raw(1, HJ_BYTES)
+    if hj == 0 {
+        CallApi.rs_close(rs.close, c_job)
+        fail .Source { what: "out of memory allocating host open job" }
+    }
+    let words: [u64; 16] = [
+        HJ_TAG_OPEN, c_job, rs.open, rs.describe, rs.scan, rs.step_open, rs.step_scan,
+        rs.next_read, rs.read_done, rs.cancel, rs.close, 0u64, 0u64, 0u64, 0u64, 0u64,
+    ]
+    let _ = CallApi.copy_u64_out(hj, words, HJ_BYTES)
+    hj
+}
+
+priv fn alloc_scan_host_job(rs: NativeRowSource, c_job: u64, n_cols: u64, max_workers: u64) -> u64 needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+    let workers: u64 = std.num.max(max_workers, 1)
+    let hj: u64 = CallApi.calloc_raw(1, HJ_BYTES)
+    let blocks_arr: u64 = CallApi.calloc_raw(workers, 8)
+    let akeys_arr: u64 = CallApi.calloc_raw(workers, 8)
+    let skeys_arr: u64 = CallApi.calloc_raw(workers, 8)
+    if hj == 0 || blocks_arr == 0 || akeys_arr == 0 || skeys_arr == 0 {
+        if hj != 0 { CallApi.free_raw(hj) }
+        if blocks_arr != 0 { CallApi.free_raw(blocks_arr) }
+        if akeys_arr != 0 { CallApi.free_raw(akeys_arr) }
+        if skeys_arr != 0 { CallApi.free_raw(skeys_arr) }
+        CallApi.rs_close(rs.close, c_job)
+        fail .Source { what: "out of memory allocating host scan job" }
+    }
+    let block_bytes: u64 = RS_BATCH_BYTES + CALL_ERROR_BYTES + n_cols * RS_BATCH_COL_BYTES
+    let failed: bool = for w in 0..workers {
+        let wb: u64 = CallApi.calloc_raw(1, block_bytes)
+        if wb == 0 { break true }
+        at<u64>(blocks_arr + w * 8).write(wb)
+        match std.hot.try_box_new_shared<WorkerArrowSlot>(WorkerArrowSlot {
+            temp_schemas: Vec.filled<u64>(n_cols, 0),
+            temp_allocs: [],
+        }) {
+            .Ok(ak) => { at<u64>(akeys_arr + w * 8).write(ak) }
+            .Err(_) => { break true }
+        }
+        match std.hot.try_box_new_shared<WorkerState>(new_worker_state(n_cols)) {
+            .Ok(sk) => { at<u64>(skeys_arr + w * 8).write(sk) }
+            .Err(_) => { break true }
+        }
+    } else { false }
+    if failed {
+        for w in 0..workers {
+            let wb: u64 = at<u64>(blocks_arr + w * 8).read()
+            if wb != 0 { CallApi.free_raw(wb) }
+            let ak: u64 = at<u64>(akeys_arr + w * 8).read()
+            if ak != 0 { let _ = std.hot.box_into_inner<WorkerArrowSlot>(ak) }
+            let sk: u64 = at<u64>(skeys_arr + w * 8).read()
+            if sk != 0 { let _ = std.hot.box_into_inner<WorkerState>(sk) }
+        }
+        CallApi.free_raw(blocks_arr)
+        CallApi.free_raw(akeys_arr)
+        CallApi.free_raw(skeys_arr)
+        CallApi.free_raw(hj)
+        CallApi.rs_close(rs.close, c_job)
+        fail .Source { what: "out of memory allocating worker batch buffers" }
+    }
+    let words: [u64; 16] = [
+        HJ_TAG_SCAN, c_job, rs.open, rs.describe, rs.scan, rs.step_open, rs.step_scan,
+        rs.next_read, rs.read_done, rs.cancel, rs.close, n_cols, workers, blocks_arr, akeys_arr, skeys_arr,
+    ]
+    let _ = CallApi.copy_u64_out(hj, words, HJ_BYTES)
+    hj
+}
+
+priv fn rs_open_impl(source: rowsource.SourceId, host: rowsource.HostSpec, urls: Vec<str>, options: Vec<(str, str)>) -> u64 needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+        let .Some(rs) = load_row_source(source.handle) else {
+            fail .Unsupported { what: "unknown native row-source handle ${source.handle}" }
+        }
+        let text_bytes: u64 = 0
+        for u in urls { text_bytes += std.bytes.of_str(u).len() + 1 }
+        for (k, v) in options { text_bytes += std.bytes.of_str(k).len() + 1 + std.bytes.of_str(v).len() + 1 }
+        let off_host: u64 = 0
+        let off_job: u64 = off_host + RS_HOST_BYTES
+        let off_err: u64 = off_job + 8
+        let off_urls: u64 = off_err + CALL_ERROR_BYTES
+        let off_opts: u64 = off_urls + urls.len() * 16
+        let off_text: u64 = off_opts + options.len() * RS_OPT_BYTES
+        let total: u64 = align8(off_text + text_bytes)
+        let block: u64 = rs_alloc(total)?
+        defer CallApi.free(at<u8>(block))
+
+        at<NativeRsHost>(block + off_host).write(NativeRsHost {
+            size: RS_HOST_BYTES,
+            max_workers: host.max_workers,
+            reserved: 0,
+            batch_rows: host.batch_rows,
+            memory_bytes: host.memory_bytes,
+        })
+        let cur: u64 = block + off_text
+        for i in 0..urls.len() {
+            let bs: [u8] = std.bytes.of_str(urls[i])
+            if bs.len() > 0 { put_bytes(cur, bs) }
+            at<u8>(cur + bs.len()).write(0)
+            at<NativeString>(block + off_urls + i * 16).write(NativeString { data: cur, size: bs.len() })
+            cur += bs.len() + 1
+        }
+        for i in 0..options.len() {
+            let (k, v) = (std.bytes.of_str(options[i].0), std.bytes.of_str(options[i].1))
+            let kp: u64 = cur
+            if k.len() > 0 { put_bytes(kp, k) }
+            at<u8>(kp + k.len()).write(0)
+            cur += k.len() + 1
+            let vp: u64 = cur
+            if v.len() > 0 { put_bytes(vp, v) }
+            at<u8>(vp + v.len()).write(0)
+            cur += v.len() + 1
+            at<NativeRsOption>(block + off_opts + i * RS_OPT_BYTES).write(NativeRsOption {
+                key_data: kp, key_size: k.len(), val_data: vp, val_size: v.len(),
+            })
+        }
+        let urls_ptr: u64 = if urls.len() > 0 { block + off_urls } else { 0 }
+        let opts_ptr: u64 = if options.len() > 0 { block + off_opts } else { 0 }
+        let ok: i32 = CallApi.rs_open(rs.open, rs.user, block + off_host, urls.len(), urls_ptr, options.len(), opts_ptr, block + off_job, block + off_err)
+        if ok == 0 { fail .Source { what: rs_err_text(block + off_err) } }
+        let c_job: u64 = at<u64>(block + off_job).read()
+        if c_job == 0 { fail .InvalidData { what: "row source open succeeded with NULL job handle" } }
+        alloc_open_host_job(rs, c_job)?
+    }
+
+priv fn rs_describe_impl(_source: rowsource.SourceId, job: u64) -> (Vec<arrow.Field>, rowsource.Estimate) needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+        if job == 0 { fail .InvalidData { what: "null open job handle in describe" } }
+        let hj: [u64; 16] = load_host_job(job)
+        let off_schema: u64 = 0
+        let off_est: u64 = arrow_c.SCHEMA_BYTES
+        let off_err: u64 = off_est + RS_EST_BYTES
+        let block: u64 = rs_alloc(off_err + CALL_ERROR_BYTES)?
+        defer {
+            release_c_schema(block + off_schema)
+            CallApi.free(at<u8>(block))
+        }
+        at<NativeRsEstimate>(block + off_est).write(NativeRsEstimate {
+            size: RS_EST_BYTES,
+            flags: 0,
+            has_rows: 0,
+            _r1: 0, _r2: 0, _r3: 0, _r4: 0,
+            estimated_rows: 0,
+            estimated_bytes: 0,
+        })
+        let ok: i32 = CallApi.rs_describe(hj[HJ_DESCRIBE], hj[HJ_CJOB], block + off_schema, block + off_est, block + off_err)
+        if ok == 0 { fail .Source { what: rs_err_text(block + off_err) } }
+        let root: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(block + off_schema)
+        let root_fmt: str = (arrow_c.read_cstr(root.format) catch { e => fail .InvalidData { what: "describe schema: $e" } }) ?? ""
+        if root_fmt != "+s" {
+            fail .InvalidData { what: "row source describe must return struct ArrowSchema (\"+s\"), got \"$root_fmt\"" }
+        }
+        if root.n_children < 0 || (root.n_children > 0 && root.children == 0) {
+            fail .InvalidData { what: "row source describe returned invalid struct children" }
+        }
+        let dict_ids: i64 = 0
+        let imported: arrow.Field = arrow_c.import_field_schema(block + off_schema, RS_ARROW_OPTS, mut dict_ids) catch {
+            e => fail .InvalidData { what: "row source describe schema import failed: $e" }
+        }
+        let .Struct { fields } = imported.data_type else {
+            fail .InvalidData { what: "row source describe did not produce a struct schema" }
+        }
+        // Preserve exact physical temporal types that `arrow_c.import_field_schema` normalizes
+        // (`tdm` -> Date64, `tts` -> Time32(.Second), `ttm` -> Time32(.Millisecond)) so flat
+        // INT32/INT64 batches and default Arrow schemas use the library's described physical unit.
+        for k in 0..fields.len() {
+            let child_ptr: u64 = at<u64>(root.children + k * 8).read()
+            if child_ptr == 0 { continue }
+            let cs: arrow_c.ArrowSchema = arrow_c.ArrowSchema.read(child_ptr)
+            if cs.dictionary != 0 { continue }
+            let cfmt: str = (arrow_c.read_cstr(cs.format) catch { e => fail .InvalidData { what: "describe child $k: $e" } }) ?? ""
+            match cfmt {
+                "tdm" => { fields[k].data_type = .Date64 }
+                "tts" => { fields[k].data_type = .Time32 { unit: .Second } }
+                "ttm" => { fields[k].data_type = .Time32 { unit: .Millisecond } }
+                _ => {}
+            }
+        }
+        let est_c: NativeRsEstimate = at<NativeRsEstimate>(block + off_est).read()
+        let est = rowsource.Estimate {
+            has_rows: est_c.has_rows != 0,
+            estimated_rows: est_c.estimated_rows,
+            estimated_bytes: est_c.estimated_bytes,
+        }
+        (move fields, est)
+    }
+
+priv fn rs_scan_impl(source: rowsource.SourceId, table_job: u64, req: rowsource.ScanRequest) -> (u64, rowsource.ScanReply) needs { CallApi, std.Unsafe } fails { rowsource.Error } {
+        if table_job == 0 { fail .InvalidData { what: "null table_job handle in scan" } }
+        let .Some(rs) = load_row_source(source.handle) else {
+            fail .Unsupported { what: "unknown native row-source handle ${source.handle}" }
+        }
+        let c_table_job: u64 = at<u64>(table_job + HJ_CJOB * 8).read()
+        let total_vals: u64 = 0
+        let text_bytes: u64 = 0
+        for f in req.filters {
+            total_vals += f.values.len()
+            for v in f.values {
+                if v is .Bytes(bs) { text_bytes += bs.len() + 1 }
+            }
+        }
+        let has_order: bool = req.order_keys.len() > 0 && req.order_limit is .Some(_)
+        let ord_count: u64 = if has_order { req.order_keys.len() } else { 0 }
+        let off_req: u64 = 0
+        let off_reply: u64 = off_req + RS_SCAN_REQ_BYTES
+        let off_job: u64 = off_reply + RS_SCAN_REPLY_BYTES
+        let off_err: u64 = off_job + 8
+        let off_cols: u64 = off_err + CALL_ERROR_BYTES
+        let off_status: u64 = off_cols + align8(req.columns.len() * 4)
+        let off_specs: u64 = off_status + align8(req.filters.len())
+        let off_vals: u64 = off_specs + req.filters.len() * RS_FILTER_SPEC_BYTES
+        let off_order: u64 = off_vals + total_vals * RS_FILTER_VAL_BYTES
+        let off_text: u64 = off_order + ord_count * RS_ORDER_KEY_BYTES
+        let block: u64 = rs_alloc(align8(off_text + text_bytes))?
+        defer CallApi.free(at<u8>(block))
+
+        for i in 0..req.columns.len() {
+            at<u32>(block + off_cols + i * 4).write(req.columns[i])
+        }
+        for oi in 0..ord_count {
+            let ok: rowsource.OrderKey = req.order_keys[oi]
+            at<NativeRsOrderKey>(block + off_order + oi * RS_ORDER_KEY_BYTES).write(NativeRsOrderKey {
+                column: ok.column,
+                descending: if ok.descending { 1u8 } else { 0u8 },
+                nulls_first: if ok.nulls_first { 1u8 } else { 0u8 },
+                _r0: 0,
+                _r1: 0,
+            })
+        }
+        let val_idx: u64 = 0
+        let cur_text: u64 = block + off_text
+        for fi in 0..req.filters.len() {
+            let f: view rowsource.FilterSpec = req.filters[fi]
+            let first_val_ptr: u64 = if f.values.len() > 0 { block + off_vals + val_idx * RS_FILTER_VAL_BYTES } else { 0 }
+            for v in f.values {
+                let nv: NativeRsFilterValue = match v {
+                    .Bool(b) => NativeRsFilterValue { kind: 1, scale: 0, i64_val: if b { 1 } else { 0 }, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Int64(x) => NativeRsFilterValue { kind: 2, scale: 0, i64_val: x, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Double(d) => NativeRsFilterValue { kind: 3, scale: 0, i64_val: 0, u64_val: 0, f64_val: d, bytes_data: 0, bytes_size: 0 }
+                    .Date32(d) => NativeRsFilterValue { kind: 4, scale: 0, i64_val: d, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Timestamp(t) => NativeRsFilterValue { kind: 5, scale: 0, i64_val: t, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .TimestampNs(t) => NativeRsFilterValue { kind: 6, scale: 0, i64_val: t, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Time64(t) => NativeRsFilterValue { kind: 7, scale: 0, i64_val: t, u64_val: 0, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Decimal128 { hi, lo, scale } => NativeRsFilterValue { kind: 8, scale: scale, i64_val: hi, u64_val: lo, f64_val: 0.0, bytes_data: 0, bytes_size: 0 }
+                    .Bytes(bs) => {
+                        let bp: u64 = cur_text
+                        if bs.len() > 0 { put_bytes(bp, bs) }
+                        at<u8>(bp + bs.len()).write(0)
+                        cur_text += bs.len() + 1
+                        NativeRsFilterValue { kind: 9, scale: 0, i64_val: 0, u64_val: 0, f64_val: 0.0, bytes_data: bp, bytes_size: bs.len() }
+                    }
+                }
+                at<NativeRsFilterValue>(block + off_vals + val_idx * RS_FILTER_VAL_BYTES).write(nv)
+                val_idx += 1
+            }
+            at<NativeRsFilterSpec>(block + off_specs + fi * RS_FILTER_SPEC_BYTES).write(NativeRsFilterSpec {
+                op: filter_op_code(f.op),
+                column: f.column,
+                value_count: f.values.len(),
+                value_size: RS_FILTER_VAL_BYTES,
+                values: first_val_ptr,
+            })
+        }
+        let (has_lim, lim_val): (u8, u64) = if has_order { (0u8, 0u64) } else { match req.limit { .Some(n) => (1u8, n), .None => (0u8, 0u64) } }
+        let ord_lim_val: u64 = if has_order { req.order_limit ?? 0 } else { 0 }
+        let ord_flags_val: u64 = if has_order { req.order_flags } else { 0 }
+        let rp: u64 = block + off_req
+        at<u64>(rp + 0).write(RS_SCAN_REQ_BYTES)
+        at<u64>(rp + 8).write(0)
+        at<u32>(rp + 16).write(req.max_workers)
+        at<u8>(rp + 20).write(has_lim)
+        at<u8>(rp + 21).write(if req.want_flat { 1u8 } else { 0u8 })
+        at<u64>(rp + 24).write(req.batch_rows)
+        at<u64>(rp + 32).write(lim_val)
+        at<u64>(rp + 40).write(req.columns.len())
+        at<u64>(rp + 48).write(if req.columns.len() > 0 { block + off_cols } else { 0 })
+        at<u64>(rp + 56).write(req.filters.len())
+        at<u64>(rp + 64).write(RS_FILTER_SPEC_BYTES)
+        at<u64>(rp + 72).write(if req.filters.len() > 0 { block + off_specs } else { 0 })
+        at<u64>(rp + 80).write(ord_count)
+        at<u64>(rp + 88).write(RS_ORDER_KEY_BYTES)
+        at<u64>(rp + 96).write(if ord_count > 0 { block + off_order } else { 0 })
+        at<u64>(rp + 104).write(ord_lim_val)
+        at<u64>(rp + 112).write(ord_flags_val)
+        at<NativeRsScanReply>(block + off_reply).write(NativeRsScanReply {
+            size: RS_SCAN_REPLY_BYTES,
+            limit_applied: 0,
+            _r1: 0, _r2: 0, _r3: 0, _r4: 0,
+            filter_status: if req.filters.len() > 0 { block + off_status } else { 0 },
+        })
+        let ok: i32 = CallApi.rs_scan(rs.scan, c_table_job, block + off_req, block + off_job, block + off_reply, block + off_err)
+        if ok == 0 { fail .Source { what: rs_err_text(block + off_err) } }
+        let scan_job: u64 = at<u64>(block + off_job).read()
+        if scan_job == 0 { fail .InvalidData { what: "row source scan succeeded with NULL scan_job handle" } }
+        let reply_c: NativeRsScanReply = at<NativeRsScanReply>(block + off_reply).read()
+        if reply_c.limit_applied > 1 {
+            CallApi.rs_close(rs.close, scan_job)
+            fail .InvalidData { what: "row source scan returned invalid limit_applied ${reply_c.limit_applied}" }
+        }
+        let statuses: Vec<rowsource.FilterStatus> = []
+        let all_exact: bool = true
+        for fi in 0..req.filters.len() {
+            let st: u8 = at<u8>(block + off_status + fi).read()
+            match st {
+                0 => { statuses.push(.Refused); all_exact = false }
+                1 => { statuses.push(.MayKeepMore); all_exact = false }
+                2 => { statuses.push(.Exact) }
+                _ => {
+                    CallApi.rs_close(rs.close, scan_job)
+                    fail .InvalidData { what: "row source scan returned invalid filter_status $st" }
+                }
+            }
+        }
+        if reply_c.limit_applied != 0 && (has_lim == 0 || !all_exact) {
+            CallApi.rs_close(rs.close, scan_job)
+            fail .InvalidData { what: "row source set limit_applied without an exact limit eligibility" }
+        }
+        let host_scan_job: u64 = alloc_scan_host_job(rs, scan_job, req.columns.len(), req.max_workers.to_u64())?
+        (host_scan_job, rowsource.ScanReply { limit_applied: reply_c.limit_applied != 0, filter_status: move statuses })
+    }

@@ -154,6 +154,32 @@ priv fn pg_cstr(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[0..end])
 }
 
+/// What a server says to `asks` after the startup.
+priv fn pg_answers(s: Site, asks: [Vec<u8>]) -> Vec<PgBackendMsg>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { std.sys.IoError }
+{
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    req.push_bytes(pg_build_startup(3, 0, [("user", "alice")]))
+    for a in asks { req.push_bytes(a) }
+    req.push_bytes(pg_build_terminate())
+    pg_parse_backend_stream(pg_talk(s, req.view_of())?)
+}
+
+/// The rows of one text column, and how each Execute or statement ended: `s` for a suspended portal, a tag, or an SQLSTATE.
+priv fn pg_story(msgs: [PgBackendMsg]) -> str {
+    let out: Vec<str> = []
+    for m in msgs {
+        match m.tag {
+            'D' => out.push(std.text.from_utf8_lossy(m.body[6..m.body.len()])),
+            's' => out.push("s"),
+            'C' => out.push(pg_cstr(m.body)),
+            'E' => { for part in std.text.from_utf8_lossy(m.body).split("\0") { if part.starts_with("C") { out.push(part[1..part.len()].clone()) } } }
+            _ => {}
+        }
+    }
+    std.text.join(out, " ")
+}
+
 test "pg wire: simple query, driver probes, GUCs, and empty query" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
         let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-simple"
@@ -385,6 +411,17 @@ test "pg wire: a cancel between two messages of a statement holds until the serv
     assert reg.set_active_query(cid, "next", .None)
 }
 
+test "pg wire: a session that is ready has nothing to cancel, though its last statement waited for a turn and didn't use it" {
+    let reg: PgCancels = PgCancels.new(2)
+    let secret: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let (pid, cid) = reg.register(secret)
+    assert reg.set_active_query(cid, "waits", .None)
+    reg.note_busy(cid)
+    reg.note_ready(cid)
+    assert reg.request_cancel(42, pid, secret, 1_000) is .None
+    assert reg.set_active_query(cid, "next", .None)
+}
+
 test "pg wire: LocalRows honors negotiated binary format_code == 1" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
         let dir: str = "${std.sys.temp_dir()}/iceblood-pg-test-local-bin"
@@ -500,4 +537,44 @@ test "pg_encode_local_cell encodes INT4, OID, NAME_ARRAY, TEXT, NAME, and VOID i
     assert b_void.len() == 4
 }
 
+test "pg wire: a connection that got its challenge before others failed waits like them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks, objstore.Memory = NoMemory } {
+        let s: Site = pg_test_site("${std.sys.temp_dir()}/iceblood-pg-test-throttle", "top-secret-token")?
+        defer shut(move s)
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l)
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(l)?), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let d: Desk = open_desk(std.sys.Poll.open()?)
+        defer close_desk(move d)
+        let c: Conn = Conn.new(.Plain(std.sys.Net.accept_nonblocking(l)?))
+        c.pg = .Some(PgConn.new(false))
 
+        let first: std.bytes.Bytes = std.bytes.Bytes.new()
+        first.push_str("SCRAM-SHA-256\0")
+        let hello: str = "n,,n=alice,r=clientnonce1234"
+        pg_put_be32(mut first, hello.len().to_u32())
+        first.push_str(hello)
+        let req: std.bytes.Bytes = std.bytes.Bytes.new()
+        req.push_bytes(pg_build_startup(3, 0, [("user", "alice")]))
+        req.push_bytes(pg_build_msg('p', first.view_of()))
+        assert (try std.sys.Net.send(client, req.view_of())).is_ok()
+        let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+        while !(c.pg is .Some(p) && p.phase == .SaslFinal) {
+            assert attend_pg(mut c, mut d, s)
+            if c.pg is .Some(p) && p.phase == .SaslFinal { break }
+            c.wait(mut d.poller, until) catch { Lost {} => { assert false } }
+        }
+
+        let now: i64 = (wall_ms() / 1000).to_i64()
+        s.auth_state.limiter.with(|mut limiter: auth.LoginLimiter| { for _ in 0..12 { limiter.record_failure("alice", peer_text(c.client.address), now) } })
+        assert (try std.sys.Net.send(client, pg_build_msg('p', std.bytes.of_str("c=biws,r=wrongnonce,p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")))).is_ok()
+        assert (try std.sys.Net.shutdown_write(client)).is_ok()
+        while attend_pg(mut c, mut d, s) { c.wait(mut d.poller, until) catch { Lost {} => break } }
+        pg_disconnect(s, mut c)
+        c.close()
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv(client, mut out)? > 0 {}
+        assert pg_story(pg_parse_backend_stream(out.view_of())) == "53300"
+    }
+}

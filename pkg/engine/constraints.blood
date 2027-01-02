@@ -282,37 +282,35 @@ priv fn keyed_basis(b: Option<ledger.Basis>) -> Option<ledger.Basis> { if b is .
 /// How often a statement runs again because of other writers.
 priv const KEY_TRIES: u64 = 10
 
-/// Runs `s`, which writes keys of table `o`, in a transaction of its own, so that nothing is in the table before the keys are checked.
-priv fn change_keyed(j: Job, s: sql.Statement, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let since: u64 = std.sys.Clock.now()
-    let k: u64 = 0
-    while k < KEY_TRIES || ledger.in_time(since) {
-        if k > 0 { ledger.wait_turn() catch { e => fail ledger_error(e) } }
-        k += 1
-        lake.begin(false)?
-        let done: Result<Answer, Error> = try change_rows(j, s, mut lake, pool)
-        match move done {
-            .Ok(a) => {
-                let ended: Result<(), Error> = try lake.end(true, pool)
-                match ended {
-                    .Ok(_) => {
-                        follow_open(j, o, .Enough, mut lake, pool)
-                        return a
-                    }
-                    .Err(e) => {
-                        a.close()
-                        if !(e is .Ledger { error: .Conflict { .. } }) { fail e.clone() }
-                        lake.note_loss(o.name)
-                    }
-                }
+/// Runs `s`, which writes keys of table `o`, in a transaction of its own, so that nothing is in the table before the keys are checked. Sets `lost`
+/// if another writer was faster.
+priv fn change_keyed(j: Job, s: sql.Statement, o: ledger.Open, mut lost: bool, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    lake.begin(false)?
+    let done: Result<Answer, Error> = try change_rows_once(j, s, mut lost, mut lake, pool)
+    match move done {
+        .Ok(a) => {
+            let ended: Result<(), Error> = try lake.end(true, pool)
+            if ended is .Err(e) {
+                a.close()
+                lost = lost_to_another(e, lake)
+                fail e.clone()
             }
-            .Err(e) => {
-                lake.end(false, pool)?
-                fail e
-            }
+            follow_open(j, o, .Enough, mut lake, pool)
+            a
+        }
+        .Err(e) => {
+            lake.end(false, pool)?
+            lost = lost_to_another(e, lake) || s is .Insert { conflict, .. } && conflict.len() > 0 && has_other_rules(o, mut lake, pool)
+            fail e
         }
     }
-    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}
+
+/// Whether the constraints of table `o` aren't those that it has now. ADD CONSTRAINT makes no snapshot in a folder, so one statement can
+/// see the table before and after it, and then ON CONFLICT doesn't know the key that its rows are checked for.
+priv fn has_other_rules(o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } {
+    let now: Result<ledger.Open, Error> = try open_fresh(o.name, mut lake, pool)
+    now is .Ok(n) && n.table.rules != o.table.rules
 }
 
 // ---- ALTER TABLE ----
@@ -347,19 +345,23 @@ priv fn add_constraint(j: Job, name: Vec<str>, c: sql.Constraint, mut lake: Lake
             items.push(ledger.lookup_prop(if r.kind == .Computed { tabular.Lookup { name: r.name.clone(), columns: plain_parts(c.items, fields), unique: true, keys: r.keys.clone(), read: r.columns.clone() } } else { tabular.Lookup { name: r.name.clone(), columns: [id for (id, _) in r.columns], unique: true } }))
         }
         evolved(o, .SetProps { items: items }, true, mut lake, pool)?
-        // A commit can't require a property to be as it was, only the snapshot. This one changes no row, but whoever is writing rows without
-        // knowing the constraint now has to start over. In a folder each commit requires the version of the metadata.
-        let now: ledger.Open = open_target(name, mut lake, pool)?
-        if !(now.home is .Folder { .. }) && now.table.version > 1 {
-            ledger.commit_work(mut now, ledger.Work { operation: "replace" }, mut lake.rest, pool) catch { e => fail ledger_error(e) }
-            lake.keep(now)
-        }
+        tell_writers(name, mut lake, pool)?
     }
     if done is .Err(e) {
         if !inside { lake.end(false, pool)? }
         fail e.clone()
     }
     if !inside { lake.end(true, pool)? }
+}
+
+/// Makes a snapshot that changes no row, after a change of properties. A commit can't require a property to be as it was, only the snapshot, and so
+/// whoever is writing rows or changing columns without knowing the property now has to start over. In a folder each commit requires the version of
+/// the metadata.
+priv fn tell_writers(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let now: ledger.Open = open_target(name, mut lake, pool)?
+    if now.home is .Folder { .. } || now.table.version < 2 { return }
+    ledger.commit_work(mut now, ledger.Work { operation: "replace" }, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    lake.keep(now)
 }
 
 /// Fails if a row of `o` breaks the CHECK `r`.
