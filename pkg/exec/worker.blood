@@ -187,6 +187,8 @@ pub struct Worker {
     priv emptied: Vec<Vec<i64>> = [],
     /// Where [[Worker.hand_in_groups]] sorts groups by page.
     priv sorting: Sorting = Sorting { place: [], out: [] },
+    /// Per-worker direct byte-array counters for a dense integer/date key with count-only aggregates.
+    priv direct: DirectCounts = DirectCounts {},
     priv seen: Vec<Seen> = [],
     /// Per-row-group nested outer grouping state when `cx.nested_levels > 0`.
     priv nested: NestedWorker = NestedWorker {},
@@ -355,6 +357,9 @@ pub struct Worker {
     priv skip_complete: bool = false,
     /// Rows set aside when breaking ascending order on a rising single-key grouping table.
     priv strays: StrayBuf = StrayBuf {},
+    /// Never used. Workers lie side by side in a `Vec`, and without it one's last fields can share a cache line (128 bytes on Apple's
+    /// cores) with the next one's first: TPC-DS Q92 took 22% more cycles for the same instructions. Keep it the last field.
+    priv gap: [u64; 32] = [0; 32],
 }
 
 /// More groups than this no longer fit the cache.
@@ -2854,6 +2859,12 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         }
         .Group => {
             if w.passing == 0 { n = w.leave_doomed(p, n) }
+            if w.direct.active && !w.direct.stopped {
+                let sel: Option<[u64]> = if w.passing > 0 { .Some(b.sel) } else { .None }
+                let rest: Option<u64> = w.feed_direct(cx, p, by, n, sel)
+                if rest is .Some(0) { return }
+                n = rest ?? n
+            }
             w.groups.only_counts = w.states.len() == 0 && w.passing == 0
             let before: u64 = w.groups.n
             let kept: u64 = n
@@ -3401,7 +3412,7 @@ priv fn Worker.run_screen(mut s: Worker, shared: Work, b: scan.Batch, names: [pa
 }
 
 priv fn Worker.run_again(mut s: Worker, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64, maps: Option<[std.ReadMap]>) -> bool {
-    if times < 3 || !shared.cx.progs[s.branch].repeats() { return false }
+    if times < 3 || s.direct.active || !shared.cx.progs[s.branch].repeats() { return false }
     s.run_batch(shared, b, names, maps)
     if s.error is .Some(_) { return true }
     let (groups, fed, strays_was, tail_was): (u64, u64, u64, u64) = (s.groups.n, s.fed, s.strays.total, s.strays.tail_breaks)
@@ -3411,7 +3422,7 @@ priv fn Worker.run_again(mut s: Worker, shared: Work, b: scan.Batch, names: [par
     s.run_batch(shared, b, names, maps)
     let rows: u64 = std.u64.saturating_sub(s.fed, fed)
     // Rows of several groups, or a table that was just put away, are taken one batch at a time.
-    let one: bool = s.passing == 0 && s.strays.total == strays_was && s.strays.tail_breaks == tail_was && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
+    let one: bool = !s.direct.active && s.passing == 0 && s.strays.total == strays_was && s.strays.tail_breaks == tail_was && s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.groups.sole(s.gid, rows) == .Some(g)
     if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.run_batch(shared, b, names, maps) } }
     true
 }
