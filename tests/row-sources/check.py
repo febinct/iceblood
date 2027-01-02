@@ -546,7 +546,7 @@ def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extr
             min_cancelled_reads=0, timeout=60):
     cmd = []
     if valgrind:
-        cmd.extend(["valgrind", "--error-exitcode=99", "--quiet", "--leak-check=no"])
+        cmd.extend(["valgrind", "--error-exitcode=99", "--quiet", "--leak-check=no", "--trace-children=yes"])
     cmd.extend([binary, "--no-init", "--workers", str(workers), "--mode", mode])
     if memory is not None:
         cmd.extend(["--memory", str(memory)])
@@ -556,6 +556,8 @@ def run_cli(binary, sql, extensions=(), workers=4, memory=None, mode="csv", extr
     if sql is not None:
         cmd.append(sql)
     env = os.environ.copy()
+    if valgrind and "GLIBC_TUNABLES" not in env:
+        env["GLIBC_TUNABLES"] = "glibc.malloc.hugetlb=1"
     if env_extra:
         env.update(env_extra)
     p = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=timeout)
@@ -853,6 +855,7 @@ def main():
             for mode_opt in (
                 "mode := 'arrow'",
                 "mode := 'flat', batch_rows := '17'",
+                "mode := 'flat', batch_rows := '17', dict_id := 'zero'",
                 "mode := 'views', batch_rows := '17'",
                 "mode := 'mixed', batch_rows := '17', seed := '99'",
                 "mode := 'flat', read_into := 'null'",
@@ -881,6 +884,50 @@ def main():
             assert re.search(r"scan files\s+320\s+320\b", p_exp.stdout), (
                 f"expected 'scan files  320  320' in EXPLAIN ANALYZE:\n{p_exp.stdout}"
             )
+            assert "0 of 0 files" not in p_exp.stdout and "remote object storage" not in p_exp.stdout, (
+                f"unexpected Parquet/remote wording in row-source EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
+            assert re.search(r"read 320 rows in \d+ batches, \d+ reads \(", p_exp.stdout), (
+                f"missing row-source batches/reads/bytes in EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
+            assert "in library)" in p_exp.stdout, (
+                f"missing library time in row-source EXPLAIN ANALYZE:\n{p_exp.stdout}"
+            )
+
+            # High-cardinality strings (> 2 MiB COPIED_TEXTS) trigger drop_outgrown mid-scan;
+            # verify reused worker-local dict (offsets == NULL) AND dict_id == 0 both survive cleanly.
+            drop_rsf = tmp / "drop_dict.rsf1"
+            drop_schema = [
+                ("id", T_INT64, 0, 0, True),
+                ("big", T_UTF8, 0, 0, True),
+                ("tag", T_DICT_UTF8, 0, 0, True),
+            ]
+            drop_n = 12000
+            drop_tags = [f"dict_entry_{k:03d}_payload_string" for k in range(32)]
+            drop_cols = [
+                list(range(drop_n)),
+                [f"row_{i:06d}_" + ("x" * 240) for i in range(drop_n)],
+                [drop_tags[i % 32] for i in range(drop_n)],
+            ]
+            write_rsf1(drop_rsf, drop_schema, [drop_cols])
+            for dopt in (
+                "mode := 'flat', batch_rows := '2000'",
+                "mode := 'flat', batch_rows := '2000', dict_id := 'zero'",
+                "mode := 'views', batch_rows := '2000'",
+                "mode := 'views', batch_rows := '2000', dict_id := 'zero'",
+            ):
+                p_drop = run_cli(
+                    binary,
+                    f"select count(*), sum(length(big)), count(distinct tag), min(tag), max(tag) from read_rsf('{drop_rsf}', {dopt})",
+                    extensions=(str(so_path),),
+                    workers=1,
+                    memory=16,
+                    env_extra=env_extra,
+                    valgrind=args.valgrind,
+                )
+                exp_len = drop_n * (len("row_000000_") + 240)
+                exp_line = f"{drop_n},{exp_len},32,{drop_tags[0]},{drop_tags[-1]}"
+                assert exp_line in p_drop.stdout, f"drop_outgrown dict mismatch ({dopt}): want {exp_line}, got:\n{p_drop.stdout}"
 
             # 3. Misbehaviour switches (EVERY one must fail cleanly AND satisfy all release + read invariants!)
             misbehaviours = [
@@ -889,6 +936,7 @@ def main():
                 ("name", "flat", "bad_offsets_flat", "non-monotonic offsets", None, None),
                 ("name", "arrow", "bad_offsets_arrow", "non-monotonic offsets", None, None),
                 ("tag", "flat", "bad_dict_code_flat", "dict_len", None, None),
+                ("tag", "flat", "bad_dict_offsets_flat", "non-monotonic dict_offsets", None, None),
                 ("tag", "arrow", "bad_dict_code_arrow", "DictIndexOutOfBounds", None, None),
                 ("id", "arrow", "no_buffers", "buffers", None, None),
                 ("id", "arrow", "wait_open", "Wait with no pending reads", None, None),
@@ -904,6 +952,11 @@ def main():
                 ("name", "views", "bad_view_offset", "exceeds buffer", None, None),
                 ("name", "views", "bad_view_neg_len", "negative length", None, None),
                 ("tag", "flat", "unknown_dict_ref", "unknown dict_id", None, None),
+                ("tag", "views", "bad_dict_view_index", "buffer_index", None, None),
+                ("tag", "views", "bad_dict_view_offset", "exceeds buffer", None, None),
+                ("tag", "views", "bad_dict_view_neg_len", "negative length", None, None),
+                ("tag", "views", "bad_dict_view_code", "dict_len", None, None),
+                ("tag", "views", "unknown_dict_view_ref", "unknown dict_id", None, None),
                 ("id", "flat", "small_into", "read failed", str(rsf_path), None),
                 ("id", "flat", "small_into", "read failed", http_url, None),
                 ("id", "flat", "short_read", "short read delivered 8 bytes", str(rsf_path), None),
@@ -958,6 +1011,8 @@ def main():
                         into_s = "null" if rng.randrange(4) == 0 else "into"
                         br = rng.choice([None, "17", "64"])
                         opts = [f"mode := '{mode_s}'", f"filter_mode := '{fmode_s}'", f"read_into := '{into_s}'"]
+                        if rng.randrange(4) == 0:
+                            opts.append("dict_id := 'zero'")
                         if br is not None:
                             opts.append(f"batch_rows := '{br}'")
                         if mode_s == "mixed":
