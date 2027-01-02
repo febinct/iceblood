@@ -153,6 +153,14 @@ pub struct Lake {
     priv pasts: Vec<KeptPast> = [],
     /// The tables of other formats that statements have read.
     priv sources: KeptSources = KeptSources {},
+    /// Registered row-producing table sources (exposed as `read_<name>(...)`).
+    priv row_sources: Vec<rowsource.SourceInfo> = [],
+    /// Transient row-source table jobs kept open within an active statement scope (`defer`-closed).
+    priv open_row_jobs: Vec<(rowsource.SourceId, u64)> = [],
+    /// True while inside `plan_query` or `run_query_once` so `open_row_source_call` keeps table jobs open.
+    priv row_job_scope: bool = false,
+    /// True while `run_query_once` owns the outer scope so `plan_query` keeps table jobs open into execution.
+    priv keep_row_jobs: bool = false,
     /// Whole names as statements wrote them, and as the tables are called: see [[Lake.look_up]].
     priv spelled: Vec<(Vec<str>, Vec<str>)> = [],
     /// The stored sequences that the statement uses: see numbered.blood.
@@ -746,6 +754,14 @@ priv fn prepare_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: La
 
 priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, opt: scan.ScanOptions, clocks: bool, limits: Limits, resolve: bool) -> Prepared needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     check_stopped(pool)?
+    let prev_scope: bool = lake.row_job_scope
+    let keep_rows: bool = lake.keep_row_jobs
+    let row_mark: u64 = lake.open_row_jobs.len()
+    lake.row_job_scope = true
+    defer {
+        lake.row_job_scope = prev_scope
+        if !keep_rows { close_row_jobs_from(mut lake, row_mark) }
+    }
     let names: Names = names_in(q)
     let (tables, matviews) = open_noted_with_choices(names, text, known, mut lake, pool, limits)?
     let binding: u64 = pool.trace.begin("bind")
@@ -763,13 +779,6 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let drew: bool = s.sown || s.luck != luck
     if lake.recalls { lake.recall_query(names, text, known, tables, drew) }
     let volatile: bool = volatility_reason(names, tables, s, drew, lake, regclasses, false, false) is .Some(_)
-    let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
-    let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
-        .Some(Box.new(JoinMeta {
-            cacheable: move cacheable,
-            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys), caller: lake.caller_cache_key(), pg_wire: lake.pg_wire },
-        }))
-    } else { .None }
     lake.sow(s)
     s.numbers = lake.numbering()
     pool.trace.end(binding)
@@ -777,7 +786,16 @@ priv fn plan_query(q: sql.Query, text: str, known: Vec<exec.Ex>, mut lake: Lake,
     let better: u64 = pool.trace.begin("optimize")
     defer pool.trace.end(better)
     let opt_stmt: Statement = optimize(s, opt)
+    negotiate_row_sources(mut opt_stmt, mut tables, pool, opt)?
+    let cacheable: Vec<bool> = if volatile { [] } else { [is_cacheable_table(t, lake) for t in tables] }
+    let join_meta: Option<Box<JoinMeta>> = if !volatile && cacheable.any(|b: bool| -> bool { b }) {
+        .Some(Box.new(JoinMeta {
+            cacheable: move cacheable,
+            session: SessionKey { zone: lake.kept.zone.clone(), collation: lake.kept.collation.clone(), dividing: lake.kept.dividing, numbers_keys: opt.takes(.IdKeys), caller: lake.caller_cache_key(), pg_wire: lake.pg_wire },
+        }))
+    } else { .None }
     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut opt_stmt, tables, mut lake, pool, opt.workers)?
+    if !keep_rows { clear_row_open_jobs(mut tables) }
     let p = Prepared { statement: move opt_stmt, tables: move tables, join_meta: move join_meta, heavy_keys_on: opt.takes(.HeavyKeys), elements_on: opt.takes(.EarlyGroups) && opt.takes(.Share), remotes: move remotes, matviews: move matviews }
     pool.trace.end(better)
     check_stopped(pool)?
@@ -800,15 +818,15 @@ pub fn Prepared.explain(p: Prepared) -> str {
     for i in 0..s.params.len() {
         if !vis_params[i] { continue }
         out.push("value $$$i:")
-        s.params[i].plan.describe(1, mut out)
+        s.params[i].plan.describe_with(1, p.tables, s.row_plans, mut out)
     }
     let uses: Vec<u64> = uses_of(s)
     for i in 0..s.shared.len() {
         if uses[i] == 0 || !vis_shared[i] { continue }
         out.push("shared $i:")
-        s.shared[i].describe(1, mut out)
+        s.shared[i].describe_with(1, p.tables, s.row_plans, mut out)
     }
-    s.plan.describe(0, mut out)
+    s.plan.describe_with(0, p.tables, s.row_plans, mut out)
     if p.heavy_keys_on {
         if heavy_keys_explain(s.plan, s.columns) is .Some(line) { out.push(line) }
         else if heavy_buckets_explain(s.plan, s.columns) is .Some(line) { out.push(line) }
@@ -1041,7 +1059,7 @@ priv fn Prepared.run_heeding(p: Prepared, mut cache: Option<Box<JoinCache>>, poo
         if ft is .Some(x) { settled = .Some(move x) }
     }
     if with_told_numbers(settled ?? p.statement, p.tables, stats) is .Some(x) { settled = .Some(move x) }
-    if opt.takes(.LateExtremes) { if with_last_rows(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) } }
+    if opt.takes(.LateExtremes) { if with_last_rows(settled ?? p.statement, p.tables, stats) is .Some(x) { settled = .Some(move x) } }
     if !opt.table_order { settled = .Some(without_places(settled ?? p.statement)) }
     else if with_small_order(settled ?? p.statement, stats) is .Some(x) { settled = .Some(move x) }
     pool.trace.end(applying)
@@ -1142,7 +1160,7 @@ priv fn new_runner(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSt
         ctx: move ctx, opt: opt, tables: tables.clone(), scans: [], trace: [], stats: move stats,
         columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: move uses, scanned: tables_scanned(s, tables.len()), once: move once, params: s.params.clone(),
         values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [], begun: false, twins: [], profile: [],
-        unseen: if opt.table_order { lone_places(s) } else { [] }, remotes: remotes.clone(),
+        unseen: if opt.table_order { lone_places(s) } else { [] }, remotes: remotes.clone(), row_plans: s.row_plans.clone(), row_negotiated: s.row_negotiated,
     }
 }
 

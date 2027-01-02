@@ -139,6 +139,10 @@ pub struct Runner {
     priv remotes: Vec<RemoteEndpoint> = [],
     /// Execution metrics recorded for remote fragments (surfaced in `EXPLAIN ANALYZE` and trace).
     priv remote_stats: Vec<exec.RemoteStats> = [],
+    /// Negotiated filter/limit pushdown plans for row-producing table sources.
+    priv row_plans: Vec<RowScanPlan> = [],
+    /// True once `negotiate_row_sources` ran on this statement.
+    priv row_negotiated: bool = false,
 }
 
 /// Table `made` has the columns `ids` of a scan, after filters.
@@ -835,6 +839,7 @@ priv fn at_hand(mut r: Runner, p: Pipe, ids: Vec<u64>) -> Option<u64> {
         if only_names(p.steps, ids) is .Some(from) { return .Some(r.ctx.rename(t, from, ids)) }
     }
     let .Scan(d) = p.source else { return .None }
+    if r.tables[d.table].row_source is .Some(_) { return .None }
     let .Some(all) = only_filters(p) else { return .None }
     // Queries often join the same small tables to each of several large ones.
     let known: u64 = if r.opt.takes(.Share) { r.kept.len() } else { 0 }
@@ -850,6 +855,7 @@ priv fn at_hand(mut r: Runner, p: Pipe, ids: Vec<u64>) -> Option<u64> {
 /// Notes that table `made` has the columns `ids` of `p`, for others that want the same.
 priv fn keep(mut r: Runner, p: Pipe, ids: Vec<u64>, made: u64) {
     let .Scan(d) = p.source else { return }
+    if r.tables[d.table].row_source is .Some(_) { return }
     let .Some(all) = only_filters(p) else { return }
     // Rows that only some keys left are of no use to others.
     if d.spec.members.len() + d.spec.sieves.len() == 0 && !d.cut { r.kept.push(Kept { scan: d.clone(), all: move all, ids: ids.clone(), made: made }) }
@@ -1288,6 +1294,9 @@ priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.
         }
         let steps: Vec<exec.Step> = if filter.len() > 0 { [.Filter { all: filter.clone() }] } else { [] }
         return Pipe { source: .Upload(move up), steps: move steps }
+    }
+    if r.tables[table].row_source is .Some(rs) {
+        return lower_row_source_scan(r, table, rs.view(), ids, fields, filter, extra, ks)?
     }
     if r.tables[table].pending.len() > 0 {
         fail wrong("internal error: pending table ${path_text(r.tables[table].path)} was not resolved before scan")

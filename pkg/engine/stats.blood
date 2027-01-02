@@ -290,6 +290,11 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
             out[i] = TableStats { rows: ut.rows.to_f64(), files: [] }
             continue
         }
+        if tables[i].row_source is .Some(rs) {
+            let est: rowsource.Estimate = rs.view().estimate
+            out[i] = TableStats { rows: if est.has_rows { std.num.max(est.estimated_rows.to_f64(), 1.0) } else { DEFAULT_REMOTE_ROWS }, files: [] }
+            continue
+        }
         if tables[i].source is .Some(r) { out[i] = source_stats(tables[i], r, wants[i], told[i], pool)?; continue }
         let .Some(s) = tables[i].table.snapshot else { continue }
         if s.list.len() == 0 {
@@ -596,6 +601,7 @@ priv fn covers(st: TableStats, t: tabular.Table, d: ScanDraft) -> bool { st.unre
 
 /// The table of `d` as it is to be scanned: with its files, where they were read.
 priv fn relation(r: Runner, d: ScanDraft) -> scan.Relation {
+    if d.row_scan is .Some(rs) { return .Rows(rs.clone()) }
     let t: view tabular.Table = r.tables[d.table].table
     let st: view TableStats = r.stats[d.table]
     if d.spec.counts() {
@@ -704,6 +710,7 @@ priv fn note_scans_ahead(
 ) {
     match p {
         .Scan { table, ids, fields, filter, extra } => {
+            if tables[table].row_source is .Some(_) { return }
             let t: view tabular.Table = tables[table].table
             let filtered: bool = for i in 0..ids.len() {
                 if inherited.contains(ids[i]) && fields[i] != PLACE && !(t.fields[fields[i]].id is tabular.COUNT_ID | tabular.GROUP_ID) { break true }
@@ -1056,7 +1063,9 @@ priv fn column_stats(t: tabular.Table, st: TableStats, f: tabular.Field, all: bo
     let most: f64 = if said is .Some(n) { std.num.min(std.num.max(n.to_f64(), 1.0), st.rows) } else if text { std.num.min(st.rows, texts_by_size(part)) } else { st.rows }
     let out = tabular.ColumnStats { distinct: most, bounded: false, lo: 0, hi: 0, counted: said is .Some(_), assumed: said is .None && most >= st.rows, nulls: null_share(part) }
     if text || !all { return out }
-    if st.files.len() == 0 { return tabular.ColumnStats { distinct: 1.0, ..out } }
+    if st.files.len() == 0 {
+        return if st.rows > 0.0 { out } else { tabular.ColumnStats { distinct: 1.0, ..out } }
+    }
     if part.reals { return tabular.ColumnStats { lo: part.lo, hi: part.hi, reals: true, ..out } }
     if !part.bounded { return out }
     let range: f64 = part.hi.to_f64() - part.lo.to_f64() + 1.0

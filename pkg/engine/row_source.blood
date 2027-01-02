@@ -1,0 +1,863 @@
+/// Binding, schema translation, filter/limit negotiation, and EXPLAIN formatting for row-producing table sources.
+namespace engine
+
+/// Metadata attached to a [[TableInfo]] opened via `read_<name>(...)` for a row-producing source.
+pub struct RowSourceTable {
+    /// Lowercase format name (`read_<name>`).
+    pub name: str,
+    pub source: rowsource.SourceId,
+    pub urls: Vec<str>,
+    pub options: Vec<(str, str)>,
+    /// Full Arrow schema returned by `Runtime.describe`.
+    pub schema: Vec<arrow.Field>,
+    /// Logical SQL column types parallel to `schema`.
+    pub types: Vec<exec.Type>,
+    /// Nested type shapes referenced by `Type.Nested(k)` in `types`.
+    pub shapes: Vec<Vec<tabular.Part>>,
+    /// Costing-only row/byte estimate from `Runtime.describe`. Never used to answer `COUNT(*)`.
+    pub estimate: rowsource.Estimate,
+    /// Optional table job kept open across bind/probe/run within a statement scope.
+    pub open_job: Option<u64> = .None,
+}
+
+/// Negotiated filter and limit pushdown plan for one `Plan.Scan` over a `RowSourceTable`.
+/// Keyed uniquely by `table` index alone (every `Plan.Scan` of a row source gets its own table slot).
+pub struct RowScanPlan {
+    pub table: u64,
+    pub offered_filters: Vec<rowsource.FilterSpec>,
+    pub filter_labels: Vec<str>,
+    pub filter_statuses: Vec<rowsource.FilterStatus>,
+    pub require_exact: Vec<bool>,
+    pub limit: Option<u64> = .None,
+    pub limit_applied: bool = false,
+    pub has_residual_filter: bool = false,
+}
+
+/// Closes and pops all row-source table jobs registered in `lake.open_row_jobs` from `mark` onward.
+priv fn close_row_jobs_from(mut lake: Lake, mark: u64) needs { objstore.Host } {
+    while lake.open_row_jobs.len() > mark {
+        if lake.open_row_jobs.try_pop() is .Some((src, job)) {
+            rowsource.Runtime.close(src, job)
+        }
+    }
+}
+
+/// Clears transient `open_job` handles on all row-source tables before returning a standalone `Prepared`.
+priv fn clear_row_open_jobs(mut tables: Vec<TableInfo>) {
+    for t in mut tables {
+        if t.row_source is .Some(rs) {
+            let cleared: RowSourceTable = RowSourceTable { open_job: .None, ..rs.view().to_owned() }
+            t.row_source = .Some(Box.new(move cleared))
+        }
+    }
+}
+
+/// Registers a row-producing table source in `l` (exposing `read_<name>(...)`).
+pub fn Lake.register_row_source(mut l: Lake, info: rowsource.SourceInfo) fails { Error } {
+    let low: str = std.text.lower(info.name)
+    if !rowsource.valid_source_name(low) {
+        fail said("invalid row-source name \"${info.name}\": expected an ASCII identifier")
+    }
+    let fn_name: str = "read_$low"
+    if extension_conflict(fn_name) {
+        fail said("row source \"$low\" cannot override built-in table function $fn_name")
+    }
+    for existing in l.row_sources {
+        if existing.name == low {
+            if existing.id == info.id { return }
+            fail said("row source \"$low\" is already registered with a different provider")
+        }
+    }
+    l.row_sources.push(rowsource.SourceInfo { name: move low, id: info.id })
+}
+
+/// Looks up a registered row-producing source matching table function `fn_name` (`read_<name>`).
+priv fn find_row_source(lake: Lake, fn_name: str) -> Option<rowsource.SourceInfo> {
+    if lake.row_sources.len() == 0 { return .None }
+    let low: str = std.text.lower(fn_name)
+    if !low.starts_with("read_") { return .None }
+    let want: str = low[5..low.len()].clone()
+    for s in lake.row_sources {
+        if s.name == want { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Converts a constant option expression to a string for `Runtime.open`.
+priv fn row_source_option_text(mut b: Binder, key: str, e: sql.Expr, fn_name: str, at: u64) -> str fails { exec.Error } {
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "option $key of $fn_name cannot be NULL") }
+    if x.op != .Const { fail at_error(at, "option $key of $fn_name must be a constant") }
+    match x.typ {
+        .Text => x.s.clone(),
+        .Bool => if x.v != 0 { "true" } else { "false" },
+        .Int | .Whole(_) => "${x.v}",
+        .Double | .Single => "${std.f64.from_bits(x.v.to_u64())}",
+        _ => {
+            let as_text: exec.Ex = cast(x, .Text)?
+            if as_text.op != .Const { fail at_error(at, "option $key of $fn_name must be a constant") }
+            as_text.s.clone()
+        }
+    }
+}
+
+/// Opens a `read_<name>(url_or_list, opt := val, ...)` call, validates URLs against lockdown,
+/// calls `open` + `describe`, and appends a `TableInfo` with `row_source: .Some(...)` to `out`.
+priv fn open_row_source_call(
+    src: rowsource.SourceInfo,
+    fn_name: str,
+    args: Vec<sql.Expr>,
+    named: Vec<(str, sql.Expr)>,
+    at: u64,
+    view: Vec<str>,
+    known: Vec<exec.Ex>,
+    mut lake: Lake,
+    pool: objstore.Pool,
+    mut out: Vec<TableInfo>,
+    mem_limit: u64,
+) needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    if args.len() != 1 { fail at_error(at, "$fn_name takes a path or list of paths and named options") }
+    let b: Binder = new_binder([], known)
+    let urls: Vec<str> = allowed_patterns(lake.lockdown, paths_of(mut b, args[0], fn_name, at)?)?
+    let options: Vec<(str, str)> = []
+    for (k, e) in named {
+        let low_k: str = std.text.lower(k)
+        let val: str = row_source_option_text(mut b, low_k, e, fn_name, at)?
+        options.push((move low_k, move val))
+    }
+    let path: Vec<str> = call_path(at, view)
+    let reach: tabular.Reach = lake.reach_of(path)
+    let host = rowsource.HostSpec {
+        max_workers: pool.workers().to_u32(),
+        batch_rows: rowsource.DEFAULT_BATCH_ROWS,
+        memory_bytes: if mem_limit == std.u64.MAX { 0 } else { mem_limit },
+    }
+    let (open_job_opt, schema, est): (Option<u64>, Vec<arrow.Field>, rowsource.Estimate) = if lake.row_job_scope {
+        let (job, sc, es) = scan.open_row_source_keep(src.name, src.id, urls, options, host, reach, pool) catch { e => fail file_error(e) }
+        lake.open_row_jobs.push((src.id, job))
+        (.Some(job), move sc, es)
+    } else {
+        let (sc, es) = scan.open_row_source(src.name, src.id, urls, options, host, reach, pool) catch { e => fail file_error(e) }
+        (.None, move sc, es)
+    }
+    if schema.len() == 0 {
+        fail at_error(at, "$fn_name returned an empty schema")
+    }
+    let (tbl, types, shapes) = arrow_fields_to_table(src.name, urls, schema, reach)?
+    let rs = RowSourceTable {
+        name: src.name.clone(),
+        source: src.id,
+        urls: move urls,
+        options: move options,
+        schema: move schema,
+        types: move types,
+        shapes: move shapes,
+        estimate: est,
+        open_job: open_job_opt,
+    }
+    out.push(TableInfo {
+        path: move path,
+        table: move tbl,
+        row_source: .Some(Box.new(move rs)),
+        origin: .AdminOnly { what: "reading files or URLs" },
+    })
+}
+
+/// Converts a top-level Arrow schema into a `tabular.Table` (with `snapshot: .None`),
+/// logical `exec.Type` list, and nested `tabular.Part` shapes.
+priv fn arrow_fields_to_table(
+    name: str,
+    urls: Vec<str>,
+    schema: [arrow.Field],
+    reach: tabular.Reach,
+) -> (tabular.Table, Vec<exec.Type>, Vec<Vec<tabular.Part>>) fails { exec.Error } {
+    let fields: Vec<tabular.Field> = []
+    let types: Vec<exec.Type> = []
+    let shapes: Vec<Vec<tabular.Part>> = []
+    let next_id: i32 = 1
+    for i in 0..schema.len() {
+        let f: view arrow.Field = schema[i]
+        let fid: i32 = next_id
+        next_id += 1
+        let (et, tt, parts) = arrow_type_to_engine(f.data_type, f.name, mut next_id, mut shapes)?
+        fields.push(tabular.Field {
+            id: fid,
+            name: f.name.clone(),
+            required: !f.nullable,
+            typ: tt,
+            initial: .Null,
+            nested: move parts,
+        })
+        types.push(et)
+    }
+    let loc: str = if urls.len() > 0 { urls[0].clone() } else { "read_$name" }
+    let tbl = tabular.Table {
+        location: move loc,
+        version: 2,
+        fields: move fields,
+        past: [],
+        specs: [],
+        snapshot: .None,
+        aliases: [],
+        reach: reach.clone(),
+    }
+    (move tbl, move types, move shapes)
+}
+
+/// Translates an `arrow.DataType` into `(exec.Type, tabular.Type, top_nested_parts)`.
+priv fn arrow_type_to_engine(
+    dt: arrow.DataType,
+    col_name: str,
+    mut next_id: i32,
+    mut shapes: Vec<Vec<tabular.Part>>,
+) -> (exec.Type, tabular.Type, Vec<tabular.Part>) fails { exec.Error } {
+    match dt {
+        .Dictionary { value_type, .. } => arrow_type_to_engine(value_type.view(), col_name, mut next_id, mut shapes)?,
+        .Null => (.Null, .Unknown, []),
+        .Boolean => (.Bool, .Bool, []),
+        .Int8 => (.Whole(.I8), .Int, []),
+        .Int16 => (.Whole(.I16), .Int, []),
+        .Int32 => (.Whole(.I32), .Int, []),
+        .Int64 => (.Int, .Long, []),
+        .UInt8 => (.Whole(.U8), .Int, []),
+        .UInt16 => (.Whole(.U16), .Int, []),
+        .UInt32 => (.Whole(.U32), .Long, []),
+        .UInt64 => (.Whole(.U64), .Decimal { precision: 20, scale: 0 }, []),
+        .Float32 => (.Single, .Float, []),
+        .Float64 => (.Double, .Double, []),
+        .Date32 | .Date64 => (.Date, .Date, []),
+        .Time32 { .. } | .Time64 { unit: .Microsecond | .Millisecond | .Second } => (.Time, .Time, []),
+        .Time64 { unit: .Nanosecond } => (.TimeNs, .TimeNs, []),
+        .Timestamp { unit, timezone } => {
+            let has_tz: bool = timezone is .Some(_)
+            match unit {
+                .Nanosecond => if has_tz { (.TimestampTzNs, .TimestampTzNs, []) } else { (.TimestampNs, .TimestampNs, []) },
+                _ => if has_tz { (.TimestampTz, .TimestampTz, []) } else { (.Timestamp, .Timestamp, []) },
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            let p: u32 = precision.to_u32()
+            let s: u32 = if scale < 0 { fail unsupported("negative decimal scale $scale on column $col_name") } else { scale.to_u32() }
+            if p < 1 || p > 38 || s > p { fail unsupported("decimal($p, $s) on column $col_name") }
+            (.Decimal { precision: p, scale: s }, .Decimal { precision: p, scale: s }, [])
+        }
+        .Utf8 | .LargeUtf8 => (.Text, .Text, []),
+        .Binary | .LargeBinary | .FixedSizeBinary { .. } => (.Blob, .Binary, []),
+        .IntervalMonthDayNano => (.Interval, .Interval, []),
+        .List { .. } | .LargeList { .. } | .FixedSizeList { .. } | .Map { .. } | .Struct { .. } => {
+            let parts: Vec<tabular.Part> = []
+            build_arrow_parts(dt, "", mut next_id, mut parts, 0)?
+            let idx: u32 = shapes.len().to_u32()
+            shapes.push(parts.clone())
+            (.Nested(idx), .Other, move parts)
+        }
+        other => fail unsupported("Arrow type $other on row-source column $col_name"),
+    }
+}
+
+/// Recursively encodes a nested `arrow.DataType` into Iceblood's preorder `Vec<tabular.Part>` tree.
+priv fn build_arrow_parts(
+    dt: arrow.DataType,
+    name: str,
+    mut next_id: i32,
+    mut out: Vec<tabular.Part>,
+    depth: u64,
+) fails { exec.Error } {
+    if depth > 32 { fail unsupported("nested row-source column exceeds maximum depth 32") }
+    if dt is .Dictionary { value_type, .. } {
+        return build_arrow_parts(value_type.view(), name, mut next_id, mut out, depth)?
+    }
+    let at: u64 = out.len()
+    let id: i32 = next_id
+    next_id += 1
+    match dt {
+        .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => {
+            out.push(tabular.Part { id: id, form: .List, typ: .Other, size: 1, name: name.clone() })
+            build_arrow_parts(item.view().data_type, "element", mut next_id, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Map { entries, .. } => {
+            let .Struct { fields: ef } = entries.view().data_type else {
+                fail unsupported("Arrow Map entries must be a 2-field Struct")
+            }
+            if ef.len() != 2 { fail unsupported("Arrow Map entries must have 2 fields") }
+            out.push(tabular.Part { id: id, form: .Map, typ: .Other, size: 1, name: name.clone() })
+            build_arrow_parts(ef[0].data_type, "key", mut next_id, mut out, depth + 1)?
+            build_arrow_parts(ef[1].data_type, "value", mut next_id, mut out, depth + 1)?
+            out[at].size = out.len() - at
+        }
+        .Struct { fields } => {
+            out.push(tabular.Part { id: id, form: .Struct, typ: .Other, size: 1, name: name.clone() })
+            for f in fields {
+                build_arrow_parts(f.data_type, f.name, mut next_id, mut out, depth + 1)?
+            }
+            out[at].size = out.len() - at
+        }
+        _ => {
+            let (tt, detail) = arrow_scalar_part(dt)?
+            out.push(tabular.Part { id: id, form: .Value, typ: tt, size: 1, name: name.clone(), detail: move detail })
+        }
+    }
+}
+
+priv fn arrow_scalar_part(dt: arrow.DataType) -> (tabular.Type, str) fails { exec.Error } {
+    match dt {
+        .Null => (.Unknown, ""),
+        .Boolean => (.Bool, ""),
+        .Int8 => (.Int, part_detail(.Whole(.I8))),
+        .Int16 => (.Int, part_detail(.Whole(.I16))),
+        .Int32 => (.Int, part_detail(.Whole(.I32))),
+        .Int64 => (.Long, ""),
+        .UInt8 => (.Int, part_detail(.Whole(.U8))),
+        .UInt16 => (.Int, part_detail(.Whole(.U16))),
+        .UInt32 => (.Long, part_detail(.Whole(.U32))),
+        .UInt64 => (.Decimal { precision: 20, scale: 0 }, part_detail(.Whole(.U64))),
+        .Float32 => (.Float, part_detail(.Single)),
+        .Float64 => (.Double, ""),
+        .Date32 | .Date64 => (.Date, ""),
+        .Time32 { .. } | .Time64 { unit: .Microsecond | .Millisecond | .Second } => (.Time, ""),
+        .Time64 { unit: .Nanosecond } => (.TimeNs, part_detail(.TimeNs)),
+        .Timestamp { unit, timezone } => {
+            let has_tz: bool = timezone is .Some(_)
+            match unit {
+                .Nanosecond => if has_tz { (.TimestampTzNs, "") } else { (.TimestampNs, "") },
+                _ => if has_tz { (.TimestampTz, "") } else { (.Timestamp, "") },
+            }
+        }
+        .Decimal128 { precision, scale } => {
+            if scale < 0 || precision < 1 || precision > 38 || scale.to_u32() > precision.to_u32() {
+                fail unsupported("decimal($precision, $scale) inside nested row-source column")
+            }
+            (.Decimal { precision: precision.to_u32(), scale: scale.to_u32() }, "")
+        }
+        .Utf8 | .LargeUtf8 => (.Text, ""),
+        .Binary | .LargeBinary | .FixedSizeBinary { .. } => (.Binary, ""),
+        .IntervalMonthDayNano => (.Interval, ""),
+        other => fail unsupported("Arrow leaf type $other inside nested row-source column"),
+    }
+}
+
+// ---- Filter & LIMIT pushdown planning ----
+
+/// Maximum literal count in an `IN (...)` predicate offered to a row source.
+priv const MAX_PUSHED_IN_VALUES: u64 = 4096
+
+/// Whether `typ` (and underlying Arrow type `dt`) is eligible to omit Iceblood's residual filter
+/// when the row source confirms `FilterStatus.Exact`.
+/// Strictly restricted to integers (excluding unsigned 64-bit), dates, timestamps, booleans,
+/// and binary-collated text. Floats, decimals, collated text, and all other types always keep
+/// our own residual filter.
+priv fn is_exact_eligible_col(typ: exec.Type, dt: arrow.DataType) -> bool {
+    let base: arrow.DataType = match dt {
+        .Dictionary { value_type, .. } => value_type.view().to_owned(),
+        other => other.clone(),
+    }
+    if base is .UInt64 { return false }
+    match typ {
+        .Int | .Whole(_) | .Bool | .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => true,
+        .Text => true,
+        _ => false,
+    }
+}
+
+/// Converts a constant `exec.Ex` matching `col_typ` into a `rowsource.FilterValue`.
+priv fn row_filter_value(c: exec.Ex, col_typ: exec.Type) -> Option<rowsource.FilterValue> {
+    if c.op != .Const || c.typ != col_typ { return .None }
+    match col_typ {
+        .Bool => .Some(.Bool(c.v != 0)),
+        .Int | .Whole(_) => .Some(.Int64(c.v)),
+        .Double | .Single => .Some(.Double(std.f64.from_bits(c.v.to_u64()))),
+        .Date => .Some(.Date32(c.v)),
+        .Timestamp | .TimestampTz => .Some(.Timestamp(c.v)),
+        .TimestampNs | .TimestampTzNs => .Some(.TimestampNs(c.v)),
+        .Time => .Some(.Time64(c.v)),
+        .Decimal { scale, .. } => {
+            let w: exec.Wide = c.value()
+            .Some(.Decimal128 { hi: w.hi, lo: w.lo, scale: scale.to_i32() })
+        }
+        .Text | .Blob => .Some(.Bytes(exec.bytes_of(col_typ, c.s))),
+        _ => .None,
+    }
+}
+
+/// Parsed LIKE pattern classification for prefix/substring pushdown.
+priv enum LikePush {
+    Prefix { literal: Vec<u8>, exact: bool }
+    Substring { literal: Vec<u8>, exact: bool }
+}
+
+/// Classifies a case-sensitive `LIKE` pattern into exact prefix (`abc%`), exact substring (`%abc%`),
+/// or conservative non-exact substring (`must_have`).
+priv fn classify_like(pat: [u8], esc: u8) -> Option<LikePush> {
+    if pat.len() == 0 { return .None }
+    let leading_pct: bool = false
+    let trailing_pct: bool = false
+    let literal: Vec<u8> = []
+    let simple: bool = true
+    let i: u64 = 0
+    while i < pat.len() {
+        let b: u8 = pat[i]
+        if esc != 0 && b == esc && i + 1 < pat.len() {
+            literal.push(pat[i + 1])
+            i += 2
+            continue
+        }
+        if b == '%' {
+            if i == 0 && !leading_pct && literal.len() == 0 {
+                leading_pct = true
+                i += 1
+                continue
+            }
+            if i + 1 == pat.len() && !trailing_pct {
+                trailing_pct = true
+                i += 1
+                continue
+            }
+            simple = false
+            break
+        }
+        if b == '_' {
+            simple = false
+            break
+        }
+        literal.push(b)
+        i += 1
+    }
+    if simple && literal.len() > 0 {
+        if !leading_pct && trailing_pct {
+            return .Some(.Prefix { literal: move literal, exact: true })
+        }
+        if leading_pct && trailing_pct {
+            return .Some(.Substring { literal: move literal, exact: true })
+        }
+    }
+    let must: Vec<u8> = exec.must_have(pat, esc).to_vec()
+    if must.len() > 0 {
+        return .Some(.Substring { literal: move must, exact: false })
+    }
+    .None
+}
+
+/// Candidate filter extracted from one conjunct in `Plan.Scan.filter`.
+priv struct ExtractedFilter {
+    priv expr_idx: u64,
+    priv spec: rowsource.FilterSpec,
+    priv exact_eligible: bool,
+    priv label: str,
+}
+
+/// Looks up the 0-based schema field index for column ID `col_id` in `ids`/`fields` + `extra`.
+priv fn field_for_col(ids: [u64], fields: [u64], extra: [(u64, u64)], col_id: u64) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == col_id && fields[i] != PLACE { return .Some(fields[i]) }
+    }
+    for (id, f) in extra {
+        if id == col_id && f != PLACE { return .Some(f) }
+    }
+    .None
+}
+
+/// Formats a `FilterSpec` for `EXPLAIN`.
+priv fn format_filter_label(rs: RowSourceTable, spec: rowsource.FilterSpec, orig: exec.Ex) -> str {
+    let col: str = if spec.column.to_u64() < rs.schema.len() { rs.schema[spec.column.to_u64()].name.clone() } else { "col${spec.column}" }
+    match spec.op {
+        .IsNull => "$col IS NULL",
+        .IsNotNull => "$col IS NOT NULL",
+        .Prefix => "$col PREFIX",
+        .Substring => "$col SUBSTRING",
+        _ => "$col(${orig.describe()})",
+    }
+}
+
+/// Attempts to extract one pushable `FilterSpec` from conjunct `e`.
+priv fn extract_one_row_filter(
+    e: exec.Ex,
+    expr_idx: u64,
+    rs: RowSourceTable,
+    ids: [u64],
+    fields: [u64],
+    extra: [(u64, u64)],
+    columns: [ColumnInfo],
+) -> Option<ExtractedFilter> {
+    // IS NULL
+    if e.op == .IsNull && e.args.len() == 1 && e.args[0].op == .Col {
+        let cid: u64 = e.args[0].v.to_u64()
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        let exact: bool = is_exact_eligible_col(columns[cid].typ, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: .IsNull, column: f.to_u32(), values: [] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // IS NOT NULL
+    if e.op == .Not && e.args.len() == 1 && e.args[0].op == .IsNull && e.args[0].args.len() == 1 && e.args[0].args[0].op == .Col {
+        let cid: u64 = e.args[0].args[0].v.to_u64()
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        let exact: bool = is_exact_eligible_col(columns[cid].typ, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: .IsNotNull, column: f.to_u32(), values: [] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // Binary comparisons: =, <>, <, <=, >, >=
+    if e.op is .Eq | .NotEq | .Less | .LessEq && e.args.len() == 2 {
+        let (col_e, const_e, flipped): (view exec.Ex, view exec.Ex, bool) = if e.args[0].op == .Col && e.args[1].op == .Const {
+            (e.args[0], e.args[1], false)
+        } else if e.args[1].op == .Col && e.args[0].op == .Const {
+            (e.args[1], e.args[0], true)
+        } else {
+            return .None
+        }
+        let cid: u64 = col_e.v.to_u64()
+        let ctyp: exec.Type = columns[cid].typ
+        // Never push value comparisons on collated text (collation order != binary order).
+        if ctyp is .Collated(_) || col_e.typ != ctyp { return .None }
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        // Do not push value filters on UInt64 (FilterValue.Int64 is signed; Decimal128 is kept in exec).
+        if rs.schema[f].data_type is .UInt64 { return .None }
+        let val: rowsource.FilterValue = row_filter_value(const_e, ctyp)?
+        let op: rowsource.FilterOp = match e.op {
+            .Eq => .Eq,
+            .NotEq => .Ne,
+            .Less => if flipped { .Gt } else { .Lt },
+            .LessEq => if flipped { .Ge } else { .Le },
+            _ => return .None,
+        }
+        let exact: bool = is_exact_eligible_col(ctyp, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: op, column: f.to_u32(), values: [move val] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // IN (c1, c2, ...)
+    if e.op == .In && e.args.len() >= 2 && e.args.len() - 1 <= MAX_PUSHED_IN_VALUES && e.args[0].op == .Col {
+        let cid: u64 = e.args[0].v.to_u64()
+        let ctyp: exec.Type = columns[cid].typ
+        if ctyp is .Collated(_) || e.args[0].typ != ctyp { return .None }
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        if rs.schema[f].data_type is .UInt64 { return .None }
+        let vals: Vec<rowsource.FilterValue> = Vec.with_capacity<rowsource.FilterValue>(e.args.len() - 1)
+        for i in 1..e.args.len() {
+            let v: rowsource.FilterValue = row_filter_value(e.args[i], ctyp)?
+            vals.push(move v)
+        }
+        let exact: bool = e.v == 0 && is_exact_eligible_col(ctyp, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: .In, column: f.to_u32(), values: move vals }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // starts_with(col, 'prefix')
+    if e.op == .Call(.StartsWith) && e.args.len() == 2 && e.args[0].op == .Col && e.args[1].op == .Const {
+        let cid: u64 = e.args[0].v.to_u64()
+        if columns[cid].typ != .Text || e.args[0].typ != .Text || e.args[1].typ != .Text { return .None }
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        let lit: Vec<u8> = exec.bytes_of(.Text, e.args[1].s)
+        let exact: bool = is_exact_eligible_col(.Text, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: .Prefix, column: f.to_u32(), values: [.Bytes(move lit)] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // contains(col, 'sub')
+    if e.op == .Call(.Contains) && e.args.len() == 2 && e.args[0].op == .Col && e.args[1].op == .Const {
+        let cid: u64 = e.args[0].v.to_u64()
+        if columns[cid].typ != .Text || e.args[0].typ != .Text || e.args[1].typ != .Text { return .None }
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        let lit: Vec<u8> = exec.bytes_of(.Text, e.args[1].s)
+        let exact: bool = is_exact_eligible_col(.Text, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: .Substring, column: f.to_u32(), values: [.Bytes(move lit)] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    // Case-sensitive LIKE on binary-collated text
+    if e.op == .Like && e.w == 0 && e.args.len() == 1 && e.args[0].op == .Col {
+        let cid: u64 = e.args[0].v.to_u64()
+        if columns[cid].typ != .Text || e.args[0].typ != .Text { return .None }
+        let f: u64 = field_for_col(ids, fields, extra, cid)?
+        let pat: Vec<u8> = exec.bytes_of(.Text, e.s)
+        let cls: LikePush = classify_like(pat, e.v.to_u8())?
+        let (op, lit, pat_exact): (rowsource.FilterOp, Vec<u8>, bool) = match move cls {
+            .Prefix { literal, exact } => (.Prefix, move literal, exact),
+            .Substring { literal, exact } => (.Substring, move literal, exact),
+        }
+        let exact: bool = pat_exact && is_exact_eligible_col(.Text, rs.schema[f].data_type)
+        let spec = rowsource.FilterSpec { op: op, column: f.to_u32(), values: [.Bytes(move lit)] }
+        let label: str = format_filter_label(rs, spec, e)
+        return .Some(ExtractedFilter { expr_idx: expr_idx, spec: move spec, exact_eligible: exact, label: move label })
+    }
+    .None
+}
+
+/// Negotiates filter and unordered LIMIT pushdown for every row-source `Plan.Scan` in `s`.
+/// Gives EVERY `Plan.Scan` of a row source a unique table index (whether or not anything is pushed),
+/// records a `RowScanPlan` keyed by table index alone, removes exact-confirmed filters, prunes
+/// unused `extra` columns, and sets `s.row_negotiated = true`.
+priv fn negotiate_row_sources(
+    mut s: Statement,
+    mut tables: Vec<TableInfo>,
+    pool: objstore.Pool,
+    opt: scan.ScanOptions,
+) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if !tables.any(|t: TableInfo| -> bool { t.row_source is .Some(_) }) { return }
+    let plans: Vec<RowScanPlan> = []
+    let claimed: Vec<bool> = [false for _ in tables]
+    s.plan = negotiate_plan(s.plan, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+    for i in 0..s.shared.len() {
+        s.shared[i] = negotiate_plan(s.shared[i], .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+    }
+    for i in 0..s.params.len() {
+        s.params[i].plan = negotiate_plan(s.params[i].plan, .None, false, mut tables, mut claimed, s.columns, pool, opt, mut plans) catch { e => fail located("", e) }
+    }
+    s.row_plans = move plans
+    s.row_negotiated = true
+}
+
+priv fn negotiate_plan(
+    p: Plan,
+    limit_hint: Option<u64>,
+    above_filtered: bool,
+    mut tables: Vec<TableInfo>,
+    mut claimed: Vec<bool>,
+    columns: [ColumnInfo],
+    pool: objstore.Pool,
+    opt: scan.ScanOptions,
+    mut plans: Vec<RowScanPlan>,
+) -> Plan needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    match p {
+        .Sort { input, keys, limit, offset } => {
+            let next_lim: Option<u64> = if keys.len() == 0 && limit is .Some(n) { .Some(std.u64.saturating_add(n, offset)) } else { .None }
+            let next_in: Plan = negotiate_plan(input, next_lim, false, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            .Sort { input: move next_in, keys: keys.clone(), limit: limit, offset: offset }
+        }
+        .Project { input, items } => {
+            let next_in: Plan = negotiate_plan(input, limit_hint, above_filtered, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            .Project { input: move next_in, items: items.clone() }
+        }
+        .Filter { input, all } => {
+            let next_in: Plan = negotiate_plan(input, .None, true, mut tables, mut claimed, columns, pool, opt, mut plans)?
+            .Filter { input: move next_in, all: all.clone() }
+        }
+        .Scan { table, ids, fields, filter, extra } => {
+            let .Some(rs_ref) = tables[table].row_source else { return p.clone() }
+            let rs: RowSourceTable = rs_ref.view().to_owned()
+            // Every Plan.Scan of a row source gets its own unique table index whether or not anything is pushed.
+            let use_table: u64 = if claimed[table] {
+                let idx: u64 = tables.len()
+                tables.push(tables[table].clone())
+                claimed.push(true)
+                idx
+            } else {
+                claimed[table] = true
+                table
+            }
+            let can_filters: bool = (rs.source.abilities & rowsource.ABILITY_FILTERS) != 0
+            let can_limit: bool = (rs.source.abilities & rowsource.ABILITY_LIMIT) != 0
+            let extracted: Vec<ExtractedFilter> = []
+            if can_filters {
+                for i in 0..filter.len() {
+                    if extract_one_row_filter(filter[i], i, rs, ids, fields, extra, columns) is .Some(ef) {
+                        extracted.push(move ef)
+                    }
+                }
+            }
+            let all_offered_exact_eligible: bool = extracted.len() == filter.len() && extracted.all(|x: ExtractedFilter| -> bool { x.exact_eligible })
+            let push_limit: Option<u64> = if can_limit && !above_filtered && all_offered_exact_eligible { limit_hint } else { .None }
+            if extracted.len() == 0 && push_limit is .None {
+                plans.push(RowScanPlan {
+                    table: use_table,
+                    offered_filters: [],
+                    filter_labels: [],
+                    filter_statuses: [],
+                    require_exact: [],
+                    limit: .None,
+                    limit_applied: false,
+                    has_residual_filter: filter.len() > 0,
+                })
+                return .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: filter.clone(), extra: extra.clone() }
+            }
+            let col_indices: Vec<u32> = [f.to_u32() for f in fields]
+            for (_, f) in extra { col_indices.push(f.to_u32()) }
+            let offered_specs: Vec<rowsource.FilterSpec> = [x.spec.clone() for x in extracted]
+            let can_multi: bool = (rs.source.abilities & rowsource.ABILITY_MULTI_WORKER) != 0
+            let nw: u32 = (if can_multi { std.num.clamp(opt.workers, 1, pool.workers()) } else { 1 }).to_u32()
+            let host = rowsource.HostSpec { max_workers: nw, batch_rows: rowsource.DEFAULT_BATCH_ROWS, memory_bytes: 0 }
+            let probe_req = rowsource.ScanRequest {
+                max_workers: nw,
+                columns: move col_indices,
+                filters: offered_specs.clone(),
+                batch_rows: rowsource.DEFAULT_BATCH_ROWS,
+                limit: push_limit,
+                want_flat: (rs.source.abilities & rowsource.ABILITY_FLAT_BATCH) != 0,
+            }
+            let reply: rowsource.ScanReply = match rs.open_job {
+                .Some(tj) => scan.probe_row_scan_on(rs.name, rs.source, tj, probe_req) catch { e => fail file_error(e) },
+                .None => scan.probe_row_scan(rs.name, rs.source, rs.urls, rs.options, host, tables[use_table].table.reach, probe_req, pool) catch { e => fail file_error(e) },
+            }
+            if reply.filter_status.len() != extracted.len() {
+                fail file_error(.Table { url: "read_${rs.name}", error: .Corrupt { what: "row source returned ${reply.filter_status.len()} filter statuses, expected ${extracted.len()}" } })
+            }
+            let dropped: Vec<bool> = [false for _ in filter]
+            let require_exact: Vec<bool> = []
+            let all_confirmed_exact: bool = extracted.len() == filter.len()
+            for k in 0..extracted.len() {
+                let st: rowsource.FilterStatus = reply.filter_status[k]
+                let drop_it: bool = st == .Exact && extracted[k].exact_eligible
+                if drop_it {
+                    dropped[extracted[k].expr_idx] = true
+                    require_exact.push(true)
+                } else {
+                    require_exact.push(false)
+                    all_confirmed_exact = false
+                }
+            }
+            if reply.limit_applied && (push_limit is .None || above_filtered || !all_confirmed_exact) {
+                fail file_error(.Table { url: "read_${rs.name}", error: .Corrupt { what: "row source applied LIMIT despite residual or non-exact filters" } })
+            }
+            let residual: Vec<exec.Ex> = [filter[i].clone() for i in 0..filter.len() if !dropped[i]]
+            let needed_extra: Vec<u64> = []
+            for e in residual { e.columns(mut needed_extra) }
+            let kept_extra: Vec<(u64, u64)> = [(id, f) for (id, f) in extra if needed_extra.contains(id)]
+            let final_limit: Option<u64> = if push_limit is .Some(lim) && all_confirmed_exact && residual.len() == 0 { .Some(lim) } else { .None }
+            let filter_labels: Vec<str> = [x.label.clone() for x in extracted]
+            plans.push(RowScanPlan {
+                table: use_table,
+                offered_filters: move offered_specs,
+                filter_labels: move filter_labels,
+                filter_statuses: reply.filter_status,
+                require_exact: move require_exact,
+                limit: final_limit,
+                limit_applied: reply.limit_applied && final_limit is .Some(_),
+                has_residual_filter: residual.len() > 0,
+            })
+            .Scan { table: use_table, ids: ids.clone(), fields: fields.clone(), filter: move residual, extra: move kept_extra }
+        }
+        _ => {
+            let children: Vec<Plan> = []
+            for inp in p.inputs() {
+                children.push(negotiate_plan(inp, .None, false, mut tables, mut claimed, columns, pool, opt, mut plans)?)
+            }
+            p.over(move children)
+        }
+    }
+}
+
+/// Finds the negotiated `RowScanPlan` for `table` index alone.
+priv fn find_row_scan_plan(plans: [RowScanPlan], table: u64) -> Option<RowScanPlan> {
+    for rp in plans {
+        if rp.table == table {
+            return .Some(rp.clone())
+        }
+    }
+    .None
+}
+
+/// Formats a `Plan.Scan` line for a row-producing source in `EXPLAIN`, including source name,
+/// projected columns, accepted pushed filters, pushed limit, and any residual filter.
+priv fn describe_row_source_scan(rs: RowSourceTable, table: u64, ids: Vec<u64>, fields: Vec<u64>, filter: Vec<exec.Ex>, row_plans: [RowScanPlan]) -> str {
+    let cols: Vec<str> = []
+    for i in 0..fields.len() {
+        let f: u64 = fields[i]
+        if f < rs.schema.len() { cols.push("${rs.schema[f].name}(#${ids[i]})") } else { cols.push("#${ids[i]}") }
+    }
+    let pushed_parts: Vec<str> = []
+    let lim_str: str = ""
+    if find_row_scan_plan(row_plans, table) is .Some(rp) {
+        for i in 0..rp.filter_statuses.len() {
+            match rp.filter_statuses[i] {
+                .Exact => pushed_parts.push("${rp.filter_labels[i]} (exact)"),
+                .MayKeepMore => pushed_parts.push("${rp.filter_labels[i]} (may_keep_more)"),
+                .Refused => {}
+            }
+        }
+        if rp.limit is .Some(n) && rp.limit_applied { lim_str = " limit=$n" }
+    }
+    let pushed_str: str = if pushed_parts.len() > 0 { " pushed=[${std.text.join(pushed_parts, ", ")}]" } else { "" }
+    let tail: str = if filter.len() > 0 { " where ${describe_all(filter)}" } else { "" }
+    "scan read_${rs.name} [${std.text.join(cols, ", ")}]$pushed_str$lim_str$tail"
+}
+
+/// Lowers a `Plan.Scan` over a `RowSourceTable` into a `Pipe` backed by `scan.Relation.Rows`,
+/// applying negotiated filters/limit, runtime join keys (`ScanSpec.members` / `ScanSpec.ranges`),
+/// and keeping all residual filters.
+priv fn lower_row_source_scan(
+    r: Runner,
+    table: u64,
+    rs: RowSourceTable,
+    ids: Vec<u64>,
+    fields: Vec<u64>,
+    filter: Vec<exec.Ex>,
+    extra: Vec<(u64, u64)>,
+    ks: Vec<Keys>,
+) -> Pipe needs { std.tasks.Tasks } fails { exec.Error } {
+    let t: view tabular.Table = r.tables[table].table
+    let all_ids: Vec<u64> = ids.clone()
+    let all_fields: Vec<u64> = fields.clone()
+    for (id, f) in extra {
+        all_ids.push(id)
+        all_fields.push(f)
+    }
+    let cols: Vec<scan.Column> = []
+    let types: Vec<exec.Type> = []
+    let col_indices: Vec<u32> = []
+    for i in 0..all_ids.len() {
+        let f: u64 = all_fields[i]
+        let typ: exec.Type = r.columns[all_ids[i]].typ
+        types.push(typ)
+        col_indices.push(f.to_u32())
+        cols.push(scan.Column {
+            field_id: t.fields[f].id,
+            name: t.fields[f].name.clone(),
+            kind: if typ.is_bytes() { .Str } else if typ == .Double { .Float } else { .Int },
+            output: true,
+            scale: typ.scale(),
+            wide: can_be_wide(typ.kept()),
+            nested: t.fields[f].nested.clone(),
+        })
+    }
+    let (pushed_filters, req_exact, pushed_limit): (Vec<rowsource.FilterSpec>, Vec<bool>, Option<u64>) = match find_row_scan_plan(r.row_plans, table) {
+        .Some(rp) => (rp.offered_filters, rp.require_exact, rp.limit),
+        .None => {
+            if r.row_negotiated {
+                fail wrong("internal error: row-source scan on table $table (read_${rs.name}) has no negotiated plan")
+            }
+            ([], [], .None)
+        }
+    }
+    let d = ScanDraft {
+        table: table,
+        spec: scan.ScanSpec { columns: move cols, ranges: [] },
+        ids: move all_ids,
+        types: move types,
+        shown: [],
+        row_scan: .None,
+    }
+    // Apply exact runtime join keys (semi-joins / unique inner joins dropped by `drop_if_done`).
+    if r.opt.takes(.Keys) {
+        for k in ks {
+            if k.from is .Some(_) { continue }
+            if r.picked.lookup(k.id) is .Some(_) { continue }
+            if place_in(d.ids, k.id) is .Some(_) { d.narrowed = true }
+            let _ = apply_keys(mut d, k, r.sets)
+        }
+        for m in mut d.spec.members { m.survey() }
+    }
+    let has_spec_filters: bool = d.spec.members.len() > 0 || d.spec.ranges.len() > 0
+    let has_residual: bool = filter.len() > 0 || has_spec_filters
+    let final_limit: Option<u64> = if has_residual { .None } else { pushed_limit }
+    let opened_remote: bool = rs.urls.any(|u: str| -> bool { !objstore.is_local(u) })
+    let row_scan = scan.RowScan {
+        name: rs.name.clone(),
+        source: rs.source,
+        urls: rs.urls.clone(),
+        options: rs.options.clone(),
+        schema: rs.schema.clone(),
+        col_indices: move col_indices,
+        filters: move pushed_filters,
+        require_exact: move req_exact,
+        limit: final_limit,
+        has_residual_filter: has_residual,
+        reach: t.reach.clone(),
+        opened_remote: opened_remote,
+        open_job: rs.open_job,
+    }
+    d.row_scan = .Some(Box.new(move row_scan))
+    let out = Pipe { source: .Scan(move d), steps: [] }
+    with_filter(mut out, filter)
+    out
+}

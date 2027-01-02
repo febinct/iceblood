@@ -236,6 +236,10 @@ pub struct Statement {
     pub regclasses: str = "",
     /// Whether binding evaluated `current_user`, `session_user`, `current_role`, `user`, or `iceblood_principal_*`.
     pub used_caller: bool = false,
+    /// Negotiated filter and limit pushdown plans for row-producing table sources.
+    pub row_plans: Vec<RowScanPlan> = [],
+    /// True once `negotiate_row_sources` ran on this statement; every row-source scan must then have a plan.
+    pub row_negotiated: bool = false,
 }
 
 /// The columns `p` delivers.
@@ -520,6 +524,11 @@ priv fn describe_all(xs: Vec<exec.Ex>) -> str { std.text.join([x.describe() for 
 
 /// One line per operator, indented by depth.
 pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
+    p.describe_with(depth, [], [], mut out)
+}
+
+/// Like [[Plan.describe]], annotating row-source scans with their source name, column names, and pushed filters.
+pub fn Plan.describe_with(p: Plan, depth: u64, tables: [TableInfo], row_plans: [RowScanPlan], mut out: Vec<str>) {
     if p is .Secure { name, .. } {
         out.push("${std.text.repeat("  ", depth)}Secure View ($name)")
         return
@@ -530,7 +539,13 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .Held { table, .. } => "metadata $table",
         .Extension(x) => "table function ${x.name}",
         .Apply { scan, on, keep, .. } => "${if keep { "left " } else { "" }}lateral table function ${scan.name} ${describe_all(on)}",
-        .Scan { table, ids, filter, .. } => "scan $table [${list(ids)}] ${describe_all(filter)}",
+        .Scan { table, ids, fields, filter, .. } => {
+            if table < tables.len() && tables[table].row_source is .Some(rs) {
+                describe_row_source_scan(rs.view(), table, ids, fields, filter, row_plans)
+            } else {
+                "scan $table [${list(ids)}] ${describe_all(filter)}"
+            }
+        }
         .Filter { all, .. } => "filter ${describe_all(all)}",
         .Project { items, .. } => {
             let parts: Vec<str> = []
@@ -561,5 +576,5 @@ pub fn Plan.describe(p: Plan, depth: u64, mut out: Vec<str>) {
         .Remote { server, sql, estimate, .. } => "REMOTE $server: $sql (est. ${estimate.to_u64()} rows)",
     }
     out.push("${std.text.repeat("  ", depth)}$line")
-    for i in p.inputs() { i.describe(depth + 1, mut out) }
+    for i in p.inputs() { i.describe_with(depth + 1, tables, row_plans, mut out) }
 }
