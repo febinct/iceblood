@@ -50,6 +50,8 @@ pub struct ScanDraft {
     priv shown: Vec<exec.Ex>,
     /// Its filters that read several columns, for which each file's bounds are tried together.
     priv joint: Vec<exec.Ex> = [],
+    /// Row-source scan descriptor when this draft scans a `RowSourceTable`.
+    priv row_scan: Option<Box<scan.RowScan>> = .None,
 }
 
 priv fn is_whole(t: exec.Type) -> bool { t is .Int | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Bool | .Decimal { .. } }
@@ -717,6 +719,7 @@ priv fn rows_of_files(d: ScanDraft, t: tabular.Table, st: TableStats, preds: Vec
 /// again, and a table can have many thousands of files.
 priv fn draft_rows(d: ScanDraft, t: tabular.Table, st: TableStats, known: Map<u64, tabular.ColumnStats>, mut found: tabular.Estimates) -> f64 {
     let preds: Vec<tabular.Pred> = d.predicates()
+    tabular.prepare(t, mut preds)
     let ranges: Vec<(i32, i64, i64)> = [(d.spec.columns[x.col].field_id, x.lo, x.hi) for x in d.spec.ranges]
     let at: u64 = found.scan_at(preds, ranges)
     let (out, from): (f64, u64) = (0.0, 0)
@@ -728,6 +731,17 @@ priv fn draft_rows(d: ScanDraft, t: tabular.Table, st: TableStats, known: Map<u6
         out += one
     }
     for m in st.unread { if scan.may_list(t, d.spec, [m.clone()]) { out += m.rows.to_f64() } }
+    if st.files.len() == 0 && st.unread.len() == 0 && st.rows > 0.0 {
+        out = st.rows
+        for r in d.spec.ranges {
+            let share: f64 = if r.lo == r.hi {
+                if known.lookup(d.ids[r.col]) is .Some(s) { 1.0 / std.num.max(s.distinct, 1.0) } else { 0.1 }
+            } else {
+                0.33
+            }
+            out = out * share
+        }
+    }
     for i in 0..d.spec.columns.len() {
         let n: f64 = d.spec.columns[i].one_of.len().to_f64()
         if n == 0.0 { continue }
@@ -740,5 +754,8 @@ priv fn draft_rows(d: ScanDraft, t: tabular.Table, st: TableStats, known: Map<u6
         if known.lookup(d.ids[m.col]) is .Some(s) { out = out * std.num.min(n / std.num.max(s.distinct, 1.0), 1.0) }
     }
     for s in d.spec.sieves { out = out * s.ppm.to_f64() / 1000000.0 }
+    if d.row_scan is .Some(rs) && rs.view().limit is .Some(lim) {
+        out = std.num.min(out, lim.to_f64())
+    }
     out
 }

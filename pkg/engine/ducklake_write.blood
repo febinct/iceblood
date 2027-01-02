@@ -346,34 +346,41 @@ priv fn dl_rows(j: Job, name: Vec<str>, s: sql.Statement, mut lake: Lake, pool: 
 {
     let .Some((k, inner)) = lake.mounted(name) else { return .None }
     let .Some(call) = mount_ducklake_call(lake.mounts[k]) else { return .None }
+    let t = DuckLakeTarget { name: name.clone(), of: k, call: move call, inner: move inner }
+    // Nothing can have changed since the transaction began, and its earlier statements can't run again.
+    if lake.in_turn() { return .Some(dl_rows_once(j, t, s, mut lake, pool)?) }
     let since: u64 = std.sys.Clock.now()
     let tries: u64 = 0
     loop {
         tries += 1
         let more: bool = tries < AMEND_TRIES || ledger.in_time(since)
-        let done: Result<Answer, Error> = try {
-            match s {
-                .Truncate { .. } => counted(j, dl_truncate(call, inner, pool)?, pool)?
-                .Insert { columns, by_name, query, alias, overwrite, conflict, .. } => {
-                    if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT on a DuckLake table" } }
-                    dl_insert(j, call, inner, name, columns, by_name, query, alias, overwrite, mut lake, pool)?
-                }
-                _ => dl_amend(j, call, inner, name, s, mut lake, pool)?
-            }
-        }
+        let done: Result<Answer, Error> = try dl_rows_once(j, t, s, mut lake, pool)
         lake.sources.forget_kind(.DuckLake)
         match move done {
             .Ok(a) => { return .Some(move a) }
-            .Err(e) => { if !(more && e is .Ledger { error: .Conflict { .. } }) { fail e } }
+            .Err(e) => { if !(more && e is .Ledger { error: .Conflict { .. } }) || has_set(pool) { fail e } }
         }
         ledger.wait_turn() catch { e => fail ledger_error(e) }
     }
 }
 
-priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool) -> u64
+priv fn dl_rows_once(j: Job, t: DuckLakeTarget, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    match s {
+        .Truncate { .. } => counted(j, dl_truncate(t, mut lake, pool)?, pool)?
+        .Insert { columns, by_name, query, alias, overwrite, conflict, .. } => {
+            if conflict.len() > 0 { fail .Unsupported { what: "ON CONFLICT on a DuckLake table" } }
+            dl_insert(j, t, columns, by_name, query, alias, overwrite, mut lake, pool)?
+        }
+        _ => dl_amend(j, t, s, mut lake, pool)?
+    }
+}
+
+priv fn dl_truncate(t: DuckLakeTarget, mut lake: Lake, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, objstore.Host } fails { Error }
 {
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let target: ducklake.WriteTarget = dl_target(t, true, mut lake, pool)?
     let expire_ids: Vec<i64> = [df.data_file_id for df in target.data_files]
     let total_rows: u64 = 0
     for df in target.data_files { total_rows += df.record_count }
@@ -383,10 +390,9 @@ priv fn dl_truncate(call: scan.SourceCall, inner: Vec<str>, pool: objstore.Pool)
         table_id: target.table_id,
         expire_data_files: move expire_ids,
         expire_all_inlined: target.inlined.len() > 0,
-        change_made: "deleted_from_table:${target.table_id}",
+        judged: true,
     }
-    let done: bool = ducklake.commit_dml(call, inner, target, commit, [], pool) catch { e => fail .Scan { error: move e } }
-    if !done { fail changed_meanwhile(inner) }
+    dl_commit(t, target, commit, [], mut lake, pool)?
     total_rows
 }
 
@@ -404,9 +410,7 @@ priv fn dl_filling(target: ducklake.WriteTarget, columns: Vec<str>, by_name: boo
 
 priv fn dl_insert(
     j: Job,
-    call: scan.SourceCall,
-    inner: Vec<str>,
-    name: Vec<str>,
+    into: DuckLakeTarget,
     columns: Vec<str>,
     by_name: bool,
     query: Vec<sql.Query>,
@@ -415,11 +419,15 @@ priv fn dl_insert(
     mut lake: Lake,
     pool: objstore.Pool,
 ) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
+    let target: ducklake.WriteTarget = dl_target(into, overwrite, mut lake, pool)?
     let f: Filling = dl_filling(target, columns, by_name, lake)?
     let fields: Vec<tabular.Field> = f.fields.clone()
     let nf: u64 = fields.len()
-    let p: Prepared = prepare_fill(j, name, move f, query, mut lake, pool, .None, alias)?
+    // As in [[dl_amend]], the query must not read an older version than `target`.
+    if !lake.in_turn() { lake.sources.forget_kind(.DuckLake) }
+    let p: Prepared = prepare_fill(j, into.name, move f, query, mut lake, pool, .None, alias)?
+    let looks: bool = dl_reads(into, p.tables)
+    if looks { dl_look(into, mut lake) }
     let a: Answer = j.run(p, pool)?
     let n_rows: u64 = a.rows()
     let written_urls: Vec<str> = []
@@ -429,30 +437,21 @@ priv fn dl_insert(
     let expire_ids: Vec<i64> = if overwrite { [df.data_file_id for df in target.data_files] } else { [] }
     let expire_inl: bool = overwrite && target.inlined.len() > 0
     if new_files.len() > 0 || expire_ids.len() > 0 || expire_inl {
-        let change: str = if overwrite && (expire_ids.len() > 0 || expire_inl) {
-            if new_files.len() > 0 { "deleted_from_table:${target.table_id},inserted_into_table:${target.table_id}" }
-            else { "deleted_from_table:${target.table_id}" }
-        } else {
-            "inserted_into_table:${target.table_id}"
-        }
         let commit = ducklake.DmlCommit {
             table_id: target.table_id,
             new_files: move new_files,
             expire_data_files: move expire_ids,
             expire_all_inlined: expire_inl,
-            change_made: move change,
+            judged: overwrite || looks,
         }
-        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
-        if !done { fail changed_meanwhile(name) }
+        dl_commit(into, target, commit, written_urls, mut lake, pool)?
     }
     if j.returning.len() > 0 { a.from(nf) } else { counted(j, n_rows, pool)? }
 }
 
 priv fn dl_amend(
     j: Job,
-    call: scan.SourceCall,
-    inner: Vec<str>,
-    name: Vec<str>,
+    into: DuckLakeTarget,
     s: sql.Statement,
     mut lake: Lake,
     pool: objstore.Pool,
@@ -460,15 +459,16 @@ priv fn dl_amend(
     if s is .Update { sets, .. } {
         for x in sets {
             for e in x.value {
-                if aggregate_inside(e) is .Some(agg) {
+                if aggregate_inside(e, lake.extensions) is .Some(agg) {
                     fail said("the new value of a column can't be an aggregate, as $agg is: take it from a query in parentheses")
                 }
             }
         }
     }
-    let target: ducklake.WriteTarget = ducklake.load_write_target(call, inner, pool) catch { e => fail .Scan { error: move e } }
-    // The commit compares the table with `target`, so what is read from here on may be newer, but not older.
-    lake.sources.forget_kind(.DuckLake)
+    let name: Vec<str> = into.name.clone()
+    let target: ducklake.WriteTarget = dl_target(into, true, mut lake, pool)?
+    // The commit compares the table with `target`, so what is read from here on may be newer, but not older. In a transaction it's neither.
+    if !lake.in_turn() { lake.sources.forget_kind(.DuckLake) }
     // Open the target table via the normal mounted reader so the scan sees data files, delete files, and inlined rows.
     let target_tables: Vec<TableInfo> = []
     let todo: Vec<Vec<str>> = [name.clone()]
@@ -515,15 +515,17 @@ priv fn dl_amend(
     let regclasses: Option<str> = maybe_regclasses(need_reg, mut lake, pool)?
     let now: i64 = lake.now()
     if has_pending(tables) {
-        let probe: Statement = optimize(bind_amending(q, tables, j.known, m, now, exec.Luck.seeded(0), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(j.text, e) })
+        let probe: Statement = optimize(bind_amending(q, tables, j.known, m, now, exec.Luck.seeded(0), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire, lake.extensions) catch { e => fail located(j.text, e) })
         let _ = resolve_pending(probe, mut tables, mut lake, pool, j.limits)?
     }
-    let b: Statement = optimize(bind_amending(q, tables, j.known, m, now, lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire) catch { e => fail located(j.text, e) })
+    let b: Statement = optimize(bind_amending(q, tables, j.known, m, now, lake.lucky(), pivots, lake.caller, lake.pl_bindings(), lake.pl_params, regclasses, lake.pg_wire, lake.extensions) catch { e => fail located(j.text, e) })
     lake.sow(b)
     b.numbers = lake.numbering()
     let remotes: Vec<RemoteEndpoint> = attach_remote_fragments(mut b, tables, mut lake, pool, j.limits.scan.workers)?
     lake.list_sources(b, tables, pool) catch { e => fail located(j.text, e) }
     let p = Prepared { statement: move b, tables: move tables, remotes: move remotes }
+    // MERGE inserts what it doesn't find, and other subqueries may read any row.
+    if m.branches.any(|b_act: Branch| -> bool { b_act.act == .Insert }) || dl_reads(into, [x.clone() for x in p.tables if x.path != [TARGET]]) { dl_look(into, mut lake) }
     let a: Answer = j.run(p, pool)?
     if m.branches.any(|b_act: Branch| -> bool { b_act.act == .Error }) { check_errors(a, m)? }
     let struck = Struck { acts: [b_act.act for b_act in m.branches] }
@@ -549,10 +551,7 @@ priv fn dl_amend(
             if df_idx is .Some(di) {
                 let df: view ducklake.LiveDataFile = target.data_files[di]
                 let all_bits: bitmap.Roaring64 = g.rows.clone()
-                if df.delete_url is .Some(du) {
-                    let prev: Vec<i64> = ducklake.read_delete_positions(du, df.delete_file_size, df.delete_encryption_key, pool) catch { e => fail .Scan { error: move e } }
-                    for pos in prev { if pos >= 0 { let _ = all_bits.insert(pos.to_u64()) } }
-                }
+                all_bits.union_with(ducklake.read_deletes(df, target.at, pool) catch { e => fail if e is .Conflict { .. } { changed_meanwhile(name) } else { .Scan { error: move e } } })
                 if g.whole || all_bits.len() >= df.record_count {
                     expire_data_files.push(df.data_file_id)
                 } else {
@@ -585,23 +584,15 @@ priv fn dl_amend(
     let has_del: bool = expire_data_files.len() > 0 || new_deletes.len() > 0 || expire_inlined.len() > 0
     let has_ins: bool = new_files.len() > 0
     if has_del || has_ins {
-        let change: str = if has_del && has_ins {
-            "deleted_from_table:${target.table_id},inserted_into_table:${target.table_id}"
-        } else if has_del {
-            "deleted_from_table:${target.table_id}"
-        } else {
-            "inserted_into_table:${target.table_id}"
-        }
         let commit = ducklake.DmlCommit {
             table_id: target.table_id,
             new_files: move new_files,
             expire_data_files: move expire_data_files,
             new_deletes: move new_deletes,
             expire_inlined: move expire_inlined,
-            change_made: move change,
+            judged: true,
         }
-        let done: bool = ducklake.commit_dml(call, inner, target, commit, written_urls, pool) catch { e => fail .Scan { error: move e } }
-        if !done { fail changed_meanwhile(name) }
+        dl_commit(into, target, commit, written_urls, mut lake, pool)?
     }
     if j.returning.len() > 0 { a.from(m.end()).only(taken.told) } else { counted(j, struck.count, pool)? }
 }
@@ -674,8 +665,12 @@ priv fn dl_write_answer_files(
     let uuid: str = ducklake.new_uuid() catch { e => fail .Scan { error: move e } }
     let rel_name: str = "ducklake-${uuid}.parquet"
     let full_url: str = if dir.ends_with("/") { "$dir$rel_name" } else { "$dir/$rel_name" }
-    pool.put_owned(full_url, move bytes) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
-    written_urls.push(move full_url)
+    // The store may have kept the file although its answer was lost.
+    written_urls.push(full_url.clone())
+    pool.put_owned(full_url, move bytes) catch { e => {
+        pool.remove_all(written_urls) ?? ()
+        fail .Scan { error: .Store { error: e.clone() } }
+    } }
     [ducklake.NewDataFile {
         path: move rel_name,
         path_is_relative: true,
@@ -730,8 +725,9 @@ priv fn dl_write_delete_file(
     let uuid: str = ducklake.new_uuid() catch { e => fail .Scan { error: move e } }
     let rel_name: str = "ducklake-${uuid}-delete.parquet"
     let full_url: str = if dir.ends_with("/") { "$dir$rel_name" } else { "$dir/$rel_name" }
+    // The caller removes it if this fails: the store may have kept it although its answer was lost.
+    written_urls.push(full_url.clone())
     pool.put_owned(full_url, move bytes) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
-    written_urls.push(move full_url)
     ducklake.NewDeleteFile {
         data_file_id: df.data_file_id,
         old_delete_file_id: df.delete_file_id,

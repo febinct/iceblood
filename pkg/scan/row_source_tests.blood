@@ -1,0 +1,822 @@
+/// Unit and integration tests for `Relation.Rows` and `run_row_scan` in `pkg/scan`.
+namespace scan
+
+/// Test sink that counts rows, sums column 0 integers, collects strings from columns 2 & 3,
+/// and optionally stops early after `stop_at` rows.
+priv struct RowTestShared {
+    priv stop_at: u64 = 0,
+    priv seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+}
+
+priv struct RowTestSink {
+    priv rows: u64 = 0,
+    priv id_sum: i64 = 0,
+    priv id_nulls: u64 = 0,
+    priv val_neg_zeros: u64 = 0,
+    priv val_nans: u64 = 0,
+    priv names: Vec<str> = [],
+    priv tags: Vec<str> = [],
+    priv price_lo_sum: i64 = 0,
+    priv list_non_null: u64 = 0,
+    priv cols: u64 = 0,
+}
+
+impl Sink<RowTestShared> for RowTestSink {
+    fn batch(mut s: RowTestSink, shared: RowTestShared, b: Batch, tables: [parquet.StrTable]) {
+        for r in 0..b.n {
+            if ((b.sel[r / 64] >> (r % 64)) & 1) == 0 { continue }
+            s.rows += 1
+            if s.cols >= 1 {
+                let ok: bool = !b.has_nulls[0] || ((b.valid[0][r / 64] >> (r % 64)) & 1) != 0
+                if ok { s.id_sum += b.ints[0][r] } else { s.id_nulls += 1 }
+            }
+            if s.cols >= 2 {
+                let ok: bool = !b.has_nulls[1] || ((b.valid[1][r / 64] >> (r % 64)) & 1) != 0
+                if ok {
+                    let bits: u64 = b.ints[1][r].to_u64()
+                    if bits == 0x8000_0000_0000_0000u64 { s.val_neg_zeros += 1 }
+                    let f: f64 = std.f64.from_bits(bits)
+                    if f != f { s.val_nans += 1 }
+                }
+            }
+            if s.cols >= 3 {
+                let id: u32 = b.ids[2][r]
+                if id != parquet.NULL_ID { s.names.push(std.text.from_utf8_lossy(tables[2].at(id.to_u64()))) }
+            }
+            if s.cols >= 4 {
+                let id: u32 = b.ids[3][r]
+                if id != parquet.NULL_ID { s.tags.push(std.text.from_utf8_lossy(tables[3].at(id.to_u64()))) }
+            }
+            if s.cols >= 6 {
+                let ok: bool = !b.has_nulls[5] || ((b.valid[5][r / 64] >> (r % 64)) & 1) != 0
+                if ok { s.price_lo_sum += b.ints[5][r] }
+            }
+            if s.cols >= 7 {
+                if b.ids[6][r] != parquet.NULL_ID { s.list_non_null += 1 }
+            }
+        }
+        let _ = shared.seen.fetch_add(b.n, .AcqRel)
+    }
+
+    fn full(s: RowTestSink, shared: RowTestShared) -> bool {
+        let _ = s
+        shared.stop_at > 0 && shared.seen.load(.Acquire) >= shared.stop_at
+    }
+
+    fn fork(s: RowTestSink) -> RowTestSink { RowTestSink { cols: s.cols } }
+
+    fn merge(mut s: RowTestSink, move other: RowTestSink, mut _tables: Vec<parquet.StrTable>, move _other_tables: Vec<parquet.StrTable>) {
+        s.rows += other.rows
+        s.id_sum += other.id_sum
+        s.id_nulls += other.id_nulls
+        s.val_neg_zeros += other.val_neg_zeros
+        s.val_nans += other.val_nans
+        for x in other.names { s.names.push(x.clone()) }
+        for x in other.tags { s.tags.push(x.clone()) }
+        s.price_lo_sum += other.price_lo_sum
+        s.list_non_null += other.list_non_null
+    }
+}
+
+/// Sink that forces `drop_outgrown` at a tiny byte threshold (`limit_bytes`) and validates
+/// every delivered row's `tag` (col 2) against its expected value from `id` (col 0).
+priv struct OutgrowShared {
+    priv limit_bytes: u64,
+    priv clears: std.sync.Atomic<u64> = std.sync.Atomic.new(0),
+}
+
+@derive(Copy)
+priv struct OutgrowSink {
+    priv rows: u64 = 0,
+    priv bad_tags: u64 = 0,
+    priv bad_names: u64 = 0,
+}
+
+impl Sink<OutgrowShared> for OutgrowSink {
+    fn batch(mut s: OutgrowSink, _shared: OutgrowShared, b: Batch, tables: [parquet.StrTable]) {
+        let expected_tags: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+        for r in 0..b.n {
+            if ((b.sel[r / 64] >> (r % 64)) & 1) == 0 { continue }
+            s.rows += 1
+            let row_id: u64 = b.ints[0][r].to_u64()
+            let name_id: u32 = b.ids[1][r]
+            if name_id == parquet.NULL_ID || tables[1].at(name_id.to_u64()).len() < 20 { s.bad_names += 1 }
+            let tag_id: u32 = b.ids[2][r]
+            let got_tag: str = if tag_id == parquet.NULL_ID { "" } else { std.text.from_utf8_lossy(tables[2].at(tag_id.to_u64())) }
+            if got_tag != expected_tags[row_id % 4] { s.bad_tags += 1 }
+        }
+    }
+
+    fn outgrown(mut s: OutgrowSink, shared: OutgrowShared, bytes: u64) -> bool {
+        let _ = s
+        if bytes > shared.limit_bytes {
+            let _ = shared.clears.fetch_add(1, .AcqRel)
+            return true
+        }
+        false
+    }
+
+    fn fork(s: OutgrowSink) -> OutgrowSink {
+        let _ = s
+        OutgrowSink {}
+    }
+
+    fn merge(mut s: OutgrowSink, move other: OutgrowSink, mut _tables: Vec<parquet.StrTable>, move _other_tables: Vec<parquet.StrTable>) {
+        s.rows += other.rows
+        s.bad_tags += other.bad_tags
+        s.bad_names += other.bad_names
+    }
+}
+
+priv fn sample_mem_rows(n: u64) -> Vec<rowsource_mock.MemRow> {
+    let tags: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+    let out: Vec<rowsource_mock.MemRow> = []
+    for i in 0..n {
+        let id: Option<i64> = if i % 11 == 0 { .None } else { .Some(i.to_i64()) }
+        let val: Option<f64> = if i % 13 == 0 {
+            .None
+        } else if i == 1 {
+            .Some(std.f64.from_bits(0x8000_0000_0000_0000u64)) // -0.0
+        } else if i == 2 {
+            .Some(0.0 / 0.0) // NaN
+        } else {
+            .Some((i.to_i64() - 10).to_f64() * 0.5)
+        }
+        let name: Option<str> = if i % 7 == 0 { .None } else { .Some("item_$i") }
+        let tag: Option<str> = if i % 5 == 0 { .None } else { .Some(tags[i % 4].clone()) }
+        let day: Option<i32> = if i % 9 == 0 { .None } else { .Some(19000i32 + i.to_i32()) }
+        let price: Option<(i64, u64)> = if i % 6 == 0 {
+            .None
+        } else {
+            let cents: i64 = (i.to_i64() - 25) * 125
+            let hi: i64 = if cents < 0 { -1 } else { 0 }
+            .Some((hi, cents.to_u64()))
+        }
+        let nums: Option<Vec<Option<i64>>> = if i % 8 == 0 {
+            .None
+        } else if i % 8 == 1 {
+            .Some([])
+        } else {
+            .Some([.Some(i.to_i64()), .None, .Some(i.to_i64() * 2)])
+        }
+        let u32_v: Option<u32> = if i % 10 == 0 { .None } else if i == 1 { .Some(4_294_967_295u32) } else { .Some(i.to_u32()) }
+        let u64_v: Option<u64> = if i % 12 == 0 { .None } else if i == 1 { .Some(0x8000_0000_0000_0000u64) } else if i == 2 { .Some(std.u64.MAX) } else { .Some(i) }
+        out.push(rowsource_mock.MemRow {
+            id: id,
+            val: val,
+            name: move name,
+            tag: move tag,
+            day: day,
+            price: price,
+            nums: move nums,
+            u32_col: u32_v,
+            u64_col: u64_v,
+            u64_list: if i % 8 == 0 { .None } else { .Some([u64_v, .Some(0x8000_0000_0000_0001u64)]) },
+        })
+    }
+    move out
+}
+
+priv fn all_seven_spec() -> ScanSpec {
+    ScanSpec {
+        columns: [
+            Column { field_id: 1, name: "id", kind: .Int, loose: true },
+            Column { field_id: 2, name: "val", kind: .Float, loose: true },
+            Column { field_id: 3, name: "name", kind: .Str, loose: true },
+            Column { field_id: 4, name: "tag", kind: .Str, loose: true },
+            Column { field_id: 5, name: "day", kind: .Int, loose: true },
+            Column { field_id: 6, name: "price", kind: .Int, scale: 2, loose: true },
+            Column { field_id: 7, name: "nums", kind: .Str, loose: true },
+        ],
+        ranges: [],
+    }
+}
+
+test "row_source scan reads Arrow, flat, mixed, big batches, 0-column, and empty files via chunked next_read" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 8)?
+        defer pool.close()
+
+        let rows: Vec<rowsource_mock.MemRow> = sample_mem_rows(1500)
+        let bytes: Vec<u8> = rowsource_mock.encode_ibr1(rows)
+        let data_path: str = "$d/data.ibr1"
+        pool.put(data_path, bytes)?
+        let empty_path: str = "$d/empty.ibr1"
+        pool.put(empty_path, rowsource_mock.encode_ibr1([]))?
+
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memscan")
+        defer rowsource_mock.unregister_memory_source(src.id)
+
+        let (schema, est) = open_row_source(src.name, src.id, [data_path.clone()], [("chunk_bytes", "128")], rowsource.HostSpec { max_workers: 4 }, tabular.Reach {}, pool)?
+        assert schema.len() == 10
+        assert est.has_rows && est.estimated_rows == 1500
+
+        let ref_sink: Option<RowTestSink> = .None
+        for (mode, bsize, workers, wait_flag, whole_flag) in [
+            ("arrow", "128", 1u64, "false", "false"),
+            ("flat", "128", 1u64, "false", "false"),
+            ("mixed", "2500", 4u64, "false", "false"),
+            ("flat", "64", 8u64, "true", "false"),
+            ("arrow", "200", 4u64, "false", "true"),
+        ] {
+            rowsource_mock.reset_memory_source_stats(src.id)
+            let opts: Vec<(str, str)> = [
+                ("mode", mode.clone()),
+                ("batch_rows", bsize.clone()),
+                ("chunk_bytes", "512"),
+                ("wait_often", wait_flag.clone()),
+                ("use_whole", whole_flag.clone()),
+            ]
+            let rs = RowScan {
+                name: src.name.clone(),
+                source: src.id,
+                urls: [data_path.clone()],
+                options: move opts,
+                schema: schema.clone(),
+                col_indices: [0, 1, 2, 3, 4, 5, 6],
+            }
+            let shared = RowTestShared {}
+            let res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+                rs,
+                all_seven_spec(),
+                pool,
+                ScanOptions { workers: workers },
+                shared,
+                RowTestSink { cols: 7 },
+            )?
+            let st: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+            assert st.closes == st.opens + st.scans
+            assert st.double_closes == 0
+            assert st.reads_requested == st.reads_completed
+            assert st.reads_requested >= 3
+            assert res.sink.rows == 1500
+            assert res.sink.val_neg_zeros == 1
+            assert res.sink.val_nans == 1
+            assert res.sink.names.len() == 1500 - 215
+            assert res.sink.tags.len() == 1200
+            res.sink.names.sort()
+            res.sink.tags.sort()
+            match ref_sink {
+                .None => { ref_sink = .Some(res.sink) }
+                .Some(ref_s) => {
+                    assert res.sink.id_sum == ref_s.id_sum
+                    assert res.sink.id_nulls == ref_s.id_nulls
+                    assert res.sink.price_lo_sum == ref_s.price_lo_sum
+                    assert res.sink.list_non_null == ref_s.list_non_null
+                    assert res.sink.names == ref_s.names
+                    assert res.sink.tags == ref_s.tags
+                }
+            }
+        }
+
+        // 0-column COUNT(*) scan.
+        rowsource_mock.reset_memory_source_stats(src.id)
+        let count_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [data_path.clone()],
+            options: [("batch_rows", "300")],
+            schema: schema.clone(),
+            col_indices: [],
+        }
+        let count_res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+            count_rs,
+            ScanSpec { columns: [], ranges: [] },
+            pool,
+            ScanOptions { workers: 4 },
+            RowTestShared {},
+            RowTestSink { cols: 0 },
+        )?
+        assert count_res.sink.rows == 1500
+        let cst: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+        assert cst.closes == cst.opens + cst.scans && cst.double_closes == 0
+
+        // Empty file (0 rows).
+        let empty_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [empty_path.clone()],
+            options: [],
+            schema: schema.clone(),
+            col_indices: [0, 1, 2, 3, 4, 5, 6],
+        }
+        let empty_res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+            empty_rs,
+            all_seven_spec(),
+            pool,
+            ScanOptions { workers: 2 },
+            RowTestShared {},
+            RowTestSink { cols: 7 },
+        )?
+        assert empty_res.sink.rows == 0
+    }
+    }
+}
+
+test "row_source scan enforces ScanSpec contracts (members, ranges, one_of) and rejects unsupported contracts" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+
+        let data_path: str = "$d/contracts.ibr1"
+        pool.put(data_path, rowsource_mock.encode_ibr1(sample_mem_rows(400)))?
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memcontract")
+        defer rowsource_mock.unregister_memory_source(src.id)
+        let (schema, _) = open_row_source(src.name, src.id, [data_path.clone()], [], rowsource.HostSpec { max_workers: 4 }, tabular.Reach {}, pool)?
+
+        let base_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [data_path.clone()],
+            options: [("mode", "flat"), ("batch_rows", "37")],
+            schema: schema.clone(),
+            col_indices: [0, 1, 2, 3],
+        }
+        let four_cols: Vec<Column> = [
+            Column { field_id: 1, name: "id", kind: .Int, loose: true },
+            Column { field_id: 2, name: "val", kind: .Float, loose: true },
+            Column { field_id: 3, name: "name", kind: .Str, loose: true },
+            Column { field_id: 4, name: "tag", kind: .Str, loose: true },
+        ]
+
+        // 1. ScanSpec.members (bitmap) keeps only matching non-null rows (id 0 is NULL so 0 must not match).
+        let mem_bits = ScanSpec { columns: four_cols.clone(), ranges: [], members: [Members.of(0, [0, 1, 5, 11, 20, 35])] }
+        let r_bits: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(base_rs, mem_bits, pool, ScanOptions { workers: 4 }, RowTestShared {}, RowTestSink { cols: 4 })?
+        // Rows with id 1, 5, 20, 35 survive (0 and 11 are NULL since i % 11 == 0).
+        assert r_bits.sink.rows == 4 && r_bits.sink.id_sum == 1 + 5 + 20 + 35 && r_bits.sink.id_nulls == 0
+
+        // 2. ScanSpec.members (far listed) keeps only matching non-null rows.
+        let mem_far = ScanSpec { columns: four_cols.clone(), ranges: [], members: [Members.listed(0, [2, 300, 999_999_999])] }
+        let r_far: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(base_rs, mem_far, pool, ScanOptions { workers: 4 }, RowTestShared {}, RowTestSink { cols: 4 })?
+        assert r_far.sink.rows == 2 && r_far.sink.id_sum == 302
+
+        // 3. ScanSpec.ranges (lo, hi, but) drops nulls, out-of-range, and `but`.
+        let rng_spec = ScanSpec { columns: four_cols.clone(), ranges: [IntRange { col: 0, lo: 10, hi: 20, but: .Some(15) }] }
+        let r_rng: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(base_rs, rng_spec, pool, ScanOptions { workers: 2 }, RowTestShared {}, RowTestSink { cols: 4 })?
+        // 10..=20 has 11 values; 11 is NULL and 15 is excluded -> 9 rows.
+        assert r_rng.sink.rows == 9 && r_rng.sink.id_nulls == 0
+
+        // 4. Column.one_of keeps only matching non-null strings in both Arrow and flat modes.
+        for mode in ["arrow", "flat"] {
+            let one_cols: Vec<Column> = four_cols.clone()
+            one_cols[3].one_of = [std.bytes.of_str("alpha"), std.bytes.of_str("gamma")]
+            let one_rs = RowScan { options: [("mode", mode.clone()), ("batch_rows", "45")], ..base_rs.clone() }
+            let r_one: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+                one_rs,
+                ScanSpec { columns: move one_cols, ranges: [] },
+                pool,
+                ScanOptions { workers: 4 },
+                RowTestShared {},
+                RowTestSink { cols: 4 },
+            )?
+            // In 0..400: i % 5 != 0 (320 non-null tags), half are alpha/gamma -> 160 rows.
+            assert r_one.sink.rows == 160
+            for t in r_one.sink.tags { assert t == "alpha" || t == "gamma" }
+        }
+
+        // 5. Unsupported ScanSpec / Column contracts fail cleanly with ScanError.Table(.Unsupported).
+        let bad_specs: Vec<ScanSpec> = [
+            ScanSpec { columns: four_cols.clone(), ranges: [], all_rows: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], place: .Some(0) },
+            ScanSpec { columns: four_cols.clone(), ranges: [], in_order: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], aged: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], whole: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], numbers: .Some((0, 10)) },
+            ScanSpec { columns: four_cols.clone(), ranges: [], emit_ordered: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], reverse_rows: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], only_groups: .Some((0, 1)) },
+            ScanSpec { columns: four_cols.clone(), ranges: [], strict_roots: true },
+            ScanSpec { columns: four_cols.clone(), ranges: [], only: .Some([]) },
+            ScanSpec { columns: four_cols.clone(), ranges: [], parted: .Some(0) },
+            ScanSpec { columns: four_cols.clone(), ranges: [], order: .Some(ScanOrder { col: 0, descending: false, nulls_first: false }) },
+        ]
+        for bs in bad_specs {
+            let res: Result<ScanResult<RowTestSink>, ScanError> = try run_row_scan<RowTestShared, RowTestSink>(base_rs, bs, pool, ScanOptions { workers: 1 }, RowTestShared {}, RowTestSink { cols: 4 })
+            assert res is .Err(.Table { error: .Unsupported { .. }, .. })
+        }
+        let apart_cols: Vec<Column> = four_cols.clone()
+        apart_cols[0].apart = true
+        let r_apart: Result<ScanResult<RowTestSink>, ScanError> = try run_row_scan<RowTestShared, RowTestSink>(base_rs, ScanSpec { columns: move apart_cols, ranges: [] }, pool, ScanOptions { workers: 1 }, RowTestShared {}, RowTestSink { cols: 4 })
+        assert r_apart is .Err(.Table { error: .Unsupported { .. }, .. })
+    }
+    }
+}
+
+test "row_source drops outgrown string tables, invalidates FlatDictCache by generation, and interns Arrow dict once per batch" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memdict")
+        defer rowsource_mock.unregister_memory_source(src.id)
+        let schema: Vec<arrow.Field> = rowsource_mock.mem_schema()
+
+        // Point #5: stream 50,000 distinct strings + Flat DictString (dict_id = 42) under a 4 KiB
+        // outgrown threshold. Verify drop_outgrown fires repeatedly AND dictionary strings remain
+        // exact even after the cleared table grows past its prior length.
+        let out_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: ["dummy.ibr1"],
+            options: [("mode", "flat"), ("batch_rows", "2048"), ("gen_distinct_strings", "50000")],
+            schema: schema.clone(),
+            col_indices: [0, 2, 3],
+        }
+        let out_spec = ScanSpec {
+            columns: [
+                Column { field_id: 1, name: "id", kind: .Int, loose: true },
+                Column { field_id: 3, name: "name", kind: .Str, loose: true },
+                Column { field_id: 4, name: "tag", kind: .Str, loose: true },
+            ],
+            ranges: [],
+        }
+        let out_shared = OutgrowShared { limit_bytes: 4096 }
+        let out_res: ScanResult<OutgrowSink> = run_row_scan<OutgrowShared, OutgrowSink>(
+            out_rs,
+            out_spec,
+            pool,
+            ScanOptions { workers: 2 },
+            out_shared,
+            OutgrowSink {},
+        )?
+        assert out_res.sink.rows == 50_000
+        assert out_res.sink.bad_tags == 0
+        assert out_res.sink.bad_names == 0
+        assert out_shared.clears.load(.Acquire) >= 10
+
+        // Point #6: one 5,000-row Arrow batch (5 chunks of 1,024) with a 500-entry dictionary
+        // must intern the 500 dictionary entries ONCE (table len == 500), not 5 * 500 = 2,500.
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let dict_path: str = "$d/bigdict.ibr1"
+        pool.put(dict_path, rowsource_mock.encode_ibr1(sample_mem_rows(5000)))?
+        let dict_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [dict_path],
+            options: [("mode", "arrow"), ("batch_rows", "5000"), ("arrow_dict_size", "500")],
+            schema: schema.clone(),
+            col_indices: [3],
+        }
+        let dict_spec = ScanSpec {
+            columns: [Column { field_id: 4, name: "tag", kind: .Str, loose: true }],
+            ranges: [],
+        }
+        let dict_res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+            dict_rs,
+            dict_spec,
+            pool,
+            ScanOptions { workers: 1 },
+            RowTestShared {},
+            RowTestSink { cols: 0 },
+        )?
+        assert dict_res.sink.rows == 5000
+        assert dict_res.tables[0].len() == 500
+    }
+    }
+}
+
+/// Minimal loopback HTTP/1.1 range server for testing non-blocking remote polling during `.More`.
+priv fn serve_range_http(l: std.os.Fd, body: [u8]) needs { objstore.Host } {
+    loop {
+        let .Ok(fd) = try std.sys.Net.accept(l) else { return }
+        defer std.sys.Net.close_quiet(move fd)
+        let req_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            let .Ok(n) = try std.sys.Net.recv(fd, mut req_buf) else { break }
+            if n == 0 { break }
+            let s: str = std.text.from_utf8_lossy(req_buf.view_of())
+            if s.contains("\r\n\r\n") { break }
+        }
+        let req: str = std.text.from_utf8_lossy(req_buf.view_of())
+        if req.starts_with("STOP") { return }
+        if req.starts_with("HEAD ") {
+            let hdr: str = "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+            let _ = try std.sys.Net.send(fd, std.bytes.of_str(hdr))
+            continue
+        }
+        // Parse Range: bytes=...
+        let lo: u64 = 0
+        let hi: u64 = if body.len() > 0 { body.len() - 1 } else { 0 }
+        let partial: bool = false
+        for line in req.split("\r\n") {
+            let low: str = std.text.lower(line)
+            if low.starts_with("range: bytes=") {
+                partial = true
+                let spec_s: str = line[13..line.len()].trim()
+                if spec_s.starts_with("-") {
+                    let suf: u64 = parse_u64_simple(spec_s[1..spec_s.len()])
+                    let take: u64 = std.num.min(suf, body.len())
+                    lo = body.len() - take
+                    hi = if body.len() > 0 { body.len() - 1 } else { 0 }
+                } else if spec_s.contains("-") {
+                    let parts: Vec<str> = spec_s.split("-")
+                    lo = parse_u64_simple(parts[0])
+                    hi = if parts.len() > 1 && parts[1].len() > 0 { std.num.min(parse_u64_simple(parts[1]), body.len() - 1) } else { body.len() - 1 }
+                }
+            }
+        }
+        let slice_len: u64 = if lo <= hi && lo < body.len() { hi - lo + 1 } else { 0 }
+        let hdr: str = if partial {
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $lo-$hi/${body.len()}\r\nContent-Length: $slice_len\r\nConnection: close\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: $slice_len\r\nConnection: close\r\n\r\n"
+        }
+        let resp: Vec<u8> = std.bytes.of_str(hdr)
+        for i in 0..slice_len { resp.push(body[lo + i]) }
+        let _ = try std.sys.Net.send(fd, resp)
+    }
+}
+
+priv fn parse_u64_simple(s: str) -> u64 {
+    let acc: u64 = 0
+    for b in std.bytes.of_str(s.trim()) {
+        if b < '0' || b > '9' { break }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    acc
+}
+
+test "row_source polls finished remote reads during More without starving" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let body: Vec<u8> = rowsource_mock.encode_ibr1(sample_mem_rows(120))
+        let l: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move l)
+        let port: u16 = std.sys.Net.local_port(l)?
+        let url: str = "http://127.0.0.1:$port/data.ibr1"
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memremote")
+        defer rowsource_mock.unregister_memory_source(src.id)
+
+        let scanned_rows: u64 = 0
+        let run_res: Result<u64, ScanError> = scope {
+            let srv: std.tasks.Task<(), std.tasks.NoError> = fork { serve_range_http(l, body) }
+            let out: Result<u64, ScanError> = try {
+                let opts: Vec<(str, str)> = [("prefetch_on_more", "true"), ("chunk_bytes", "512"), ("batch_rows", "32")]
+                let (schema, est) = open_row_source(src.name, src.id, [url.clone()], opts, rowsource.HostSpec { max_workers: 2 }, tabular.Reach {}, pool)?
+                assert est.estimated_rows == 120
+                let rs = RowScan {
+                    name: src.name.clone(),
+                    source: src.id,
+                    urls: [url.clone()],
+                    options: move opts,
+                    schema: schema,
+                    col_indices: [0, 1, 2, 3, 4, 5, 6],
+                    opened_remote: true,
+                }
+                let res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+                    rs,
+                    all_seven_spec(),
+                    pool,
+                    ScanOptions { workers: 2 },
+                    RowTestShared {},
+                    RowTestSink { cols: 7 },
+                )?
+                res.sink.rows
+            }
+            if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+                let _ = try std.sys.Net.send(fd, std.bytes.of_str("STOP\r\n\r\n"))
+                std.sys.Net.close_quiet(move fd)
+            }
+            srv.join_ok()
+            move out
+        }
+        scanned_rows = match run_res {
+            .Ok(n) => n,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("REMOTE MORE ERR: $e")
+                fail e
+            }
+        }
+        assert scanned_rows == 120
+        let st: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+        assert st.reads_requested == st.reads_completed && st.reads_requested >= 4
+        assert st.closes == st.opens + st.scans && st.double_closes == 0
+    }
+    }
+}
+
+test "row_source scan enforces early stop, memory budget, misbehaviour validation, and reach guards" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { rowsource.Runtime = rowsource_mock.MemRuntime } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let d: str = objstore.slashed(tmp.path())
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 4)?
+        defer pool.close()
+
+        let data_path: str = "$d/rows.ibr1"
+        pool.put(data_path, rowsource_mock.encode_ibr1(sample_mem_rows(400)))?
+        let src: rowsource.SourceInfo = rowsource_mock.register_memory_source("memguard")
+        defer rowsource_mock.unregister_memory_source(src.id)
+        let (schema, _) = open_row_source(src.name, src.id, [data_path.clone()], [], rowsource.HostSpec { max_workers: 4 }, tabular.Reach {}, pool)?
+
+        // Early stop via sink.full() triggers cancel and exact-once close.
+        rowsource_mock.reset_memory_source_stats(src.id)
+        let early_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [data_path.clone()],
+            options: [("batch_rows", "10")],
+            schema: schema.clone(),
+            col_indices: [0],
+        }
+        let early_res: ScanResult<RowTestSink> = run_row_scan<RowTestShared, RowTestSink>(
+            early_rs,
+            ScanSpec { columns: [Column { field_id: 1, name: "id", kind: .Int, loose: true }], ranges: [] },
+            pool,
+            ScanOptions { workers: 4 },
+            RowTestShared { stop_at: 25 },
+            RowTestSink { cols: 1 },
+        )?
+        assert early_res.sink.rows >= 25 && early_res.sink.rows < 400
+        let est: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+        assert est.cancels >= 1 && est.closes == est.opens + est.scans && est.double_closes == 0
+
+        // Memory budget rejects oversized batches cleanly.
+        rowsource_mock.reset_memory_source_stats(src.id)
+        let mem_rs = RowScan {
+            name: src.name.clone(),
+            source: src.id,
+            urls: [data_path.clone()],
+            options: [("batch_rows", "100")],
+            schema: schema.clone(),
+            col_indices: [0],
+        }
+        let mem_res: Result<ScanResult<RowTestSink>, ScanError> = try run_row_scan<RowTestShared, RowTestSink>(
+            mem_rs,
+            ScanSpec { columns: [Column { field_id: 1, name: "id", kind: .Int, loose: true }], ranges: [] },
+            pool,
+            ScanOptions { workers: 2, memory: 64 },
+            RowTestShared {},
+            RowTestSink { cols: 1 },
+        )
+        assert mem_res is .Err(.Memory { .. })
+        let mst: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+        assert mst.closes == mst.opens + mst.scans && mst.double_closes == 0
+
+        // Misbehaviour options fail cleanly and close every job once.
+        for (opt_k, opt_v, mode) in [
+            ("fail_midway", "true", "arrow"),
+            ("bad_len", "true", "arrow"),
+            ("bad_type", "true", "arrow"),
+            ("bad_offsets", "true", "flat"),
+            ("bad_dict", "true", "flat"),
+            ("bad_limit", "true", "arrow"),
+        ] {
+            rowsource_mock.reset_memory_source_stats(src.id)
+            let bad_rs = RowScan {
+                name: src.name.clone(),
+                source: src.id,
+                urls: [data_path.clone()],
+                options: [("mode", mode.clone()), ("batch_rows", "16"), (opt_k.clone(), opt_v.clone())],
+                schema: schema.clone(),
+                col_indices: [0, 1, 2, 3],
+                has_residual_filter: true,
+            }
+            let bad_spec = ScanSpec {
+                columns: [
+                    Column { field_id: 1, name: "id", kind: .Int, loose: true },
+                    Column { field_id: 2, name: "val", kind: .Float, loose: true },
+                    Column { field_id: 3, name: "name", kind: .Str, loose: true },
+                    Column { field_id: 4, name: "tag", kind: .Str, loose: true },
+                ],
+                ranges: [],
+            }
+            let r: Result<ScanResult<RowTestSink>, ScanError> = try run_row_scan<RowTestShared, RowTestSink>(
+                bad_rs,
+                bad_spec,
+                pool,
+                ScanOptions { workers: 2 },
+                RowTestShared {},
+                RowTestSink { cols: 4 },
+            )
+            assert r is .Err(.Table { .. })
+            let bst: rowsource_mock.MemStats = rowsource_mock.memory_source_stats(src.id)
+            assert bst.closes == bst.opens + bst.scans && bst.double_closes == 0
+        }
+
+        // Security guard 1: reach.within blocks reading a local file outside the allowed directory.
+        let reach_restricted = tabular.Reach { within: ["$d/sub"] }
+        let blocked_reach: Result<(Vec<arrow.Field>, rowsource.Estimate), ScanError> = try open_row_source(
+            src.name,
+            src.id,
+            ["$d/sub/dummy.ibr1"],
+            [("redirect_url", data_path.clone())],
+            rowsource.HostSpec { max_workers: 1 },
+            reach_restricted,
+            pool,
+        )
+        assert blocked_reach is .Err(.Table { error: .Unsupported { .. }, .. })
+
+        // Security guard 2: remote-opened source requesting a local file via next_read is blocked.
+        let blocked_remote: Result<(Vec<arrow.Field>, rowsource.Estimate), ScanError> = try open_row_source(
+            src.name,
+            src.id,
+            ["s3://bucket/remote.ibr1"],
+            [("redirect_url", data_path.clone())],
+            rowsource.HostSpec { max_workers: 1 },
+            tabular.Reach {},
+            pool,
+        )
+        assert blocked_remote is .Err(.Table { error: .Unsupported { .. }, .. })
+    }
+    }
+}
+
+priv fn check_flat_vs_arrow_case(dt: arrow.DataType, pk: rowsource.FlatPrimKind, raw: [u8], valid_bm: [u8], n: u64, is_wide: bool) fails { ScanError } {
+    assert rowsource.flat_prim_matches(pk, dt)
+    let col_spec = Column { field_id: 1, name: "c", kind: .Int, wide: is_wide, loose: true }
+    let target = rowsource.ColTarget { is_str: false, wide: is_wide }
+    let b_flat = Batch.for_spec(ScanSpec { columns: [col_spec.clone()], ranges: [] })
+    let b_arrow = Batch.for_spec(ScanSpec { columns: [col_spec.clone()], ranges: [] })
+    let t2: Vec<parquet.StrTable> = [parquet.StrTable.new()]
+    let am2: Vec<u32> = []
+    let ag2: u64 = 0
+    let nb: Vec<u8> = []
+    rowsource.ensure_valid_words(mut b_flat.valid, 0)
+    let has_null: bool = rowsource.fill_valid_from_bytes(valid_bm, 0, n, mut b_flat.valid[0])
+    b_flat.has_nulls[0] = has_null
+    if is_wide { rowsource.ensure_high_words(mut b_flat.high, 0) }
+    rowsource.fill_prim_bytes(dt, raw, 0, n, rowsource.PrimFlags { wide: is_wide, has_null: has_null }, b_flat.valid[0], mut b_flat.ints[0], mut b_flat.high[0]) catch { e => fail row_source_scan_error("test", e) }
+
+    let null_buf: arrow.NullBuffer = arrow.NullBuffer.from_buffer(arrow.Buffer.from_slice(valid_bm.to_vec()), 0, n) catch { e => fail .Column { name: "c", why: "$e" } }
+    let pa: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(dt.clone(), arrow.Buffer.from_slice(raw.to_vec()), move null_buf, 0, n) catch { e => fail .Column { name: "c", why: "$e" } }
+    rowsource.fill_arrow_col(0, target, .Primitive(move pa), 0, n, 1, mut b_arrow.sel, mut b_arrow.ints, mut b_arrow.high, mut b_arrow.ids, mut b_arrow.has_nulls, mut b_arrow.valid, mut t2, mut am2, mut ag2, mut nb) catch { e => fail row_source_scan_error("test", e) }
+
+    assert b_flat.has_nulls[0] == true && b_arrow.has_nulls[0] == true
+    assert (b_flat.valid[0][0] & 31) == 0b11011 && (b_arrow.valid[0][0] & 31) == 0b11011
+    for r in 0..n {
+        if r == 2 { continue }
+        assert b_flat.ints[0][r] == b_arrow.ints[0][r]
+        if is_wide {
+            assert b_flat.high[0][r] == 0 && b_arrow.high[0][r] == 0
+        }
+    }
+}
+
+test "flat narrow primitive widening matches Arrow across all widths, UInt64 limits, and temporal units" {
+    // Compare flat narrow widening vs Arrow PrimitiveArray via the shared rowsource.fill_* kernels.
+    let n: u64 = 5
+    // Validity: row 2 is NULL (0b11011 = 27)
+    let valid_bm: Vec<u8> = [0b0001_1011u8]
+
+    let i16_raw: Vec<u8> = []
+    for v in [-32768i16, -1i16, 12345i16, 0i16, 32767i16] { i16_raw.push_u16_le(v.to_u16()) }
+    let u64_raw: Vec<u8> = []
+    for v in [0u64, 1u64, 999u64, (1u64 << 63), std.u64.MAX] { u64_raw.push_u64_le(v) }
+    let d32_raw: Vec<u8> = []
+    for v in [-719_162i32, -1i32, 0i32, 19_000i32, 2_147_483_647i32] { d32_raw.push_u32_le(v.to_u32()) }
+    let t32s_raw: Vec<u8> = []
+    for v in [0i32, 1i32, 42i32, 3600i32, 86_399i32] { t32s_raw.push_u32_le(v.to_u32()) }
+    let ts_ms_raw: Vec<u8> = []
+    // Row 2 is NULL with garbage i64.MAX that would overflow * 1000 if checked on null rows.
+    for v in [-1_000_000i64, 0i64, std.i64.MAX, 1_700_000_000_123i64, -1i64] { ts_ms_raw.push_u64_le(v.to_u64()) }
+    let f32_raw: Vec<u8> = []
+    for v in [-1.5f32, 0.0f32, 0.0f32, 3.25f32, 100.5f32] { f32_raw.push_u32_le(v.to_bits()) }
+    let bool_raw: Vec<u8> = [0u8, 1u8, 1u8, 7u8, 0u8]
+
+    check_flat_vs_arrow_case(.Int16, .Int16, i16_raw, valid_bm, n, false)?
+    check_flat_vs_arrow_case(.UInt64, .UInt64, u64_raw, valid_bm, n, true)?
+    check_flat_vs_arrow_case(.Date32, .Int32, d32_raw, valid_bm, n, false)?
+    check_flat_vs_arrow_case(.Time32 { unit: .Second }, .Int32, t32s_raw, valid_bm, n, false)?
+    check_flat_vs_arrow_case(.Timestamp { unit: .Millisecond, timezone: .None }, .Int64, ts_ms_raw, valid_bm, n, false)?
+    check_flat_vs_arrow_case(.Float32, .Float32, f32_raw, valid_bm, n, false)?
+
+    // Check 1-byte flat bools.
+    let b_spec = Column { field_id: 1, name: "b", kind: .Int, loose: true }
+    let b_bool = Batch.for_spec(ScanSpec { columns: [b_spec], ranges: [] })
+    rowsource.ensure_valid_words(mut b_bool.valid, 0)
+    let b_has_null: bool = rowsource.fill_valid_from_bytes(valid_bm, 0, n, mut b_bool.valid[0])
+    b_bool.has_nulls[0] = b_has_null
+    rowsource.fill_prim_bytes(.Boolean, bool_raw, 0, n, rowsource.PrimFlags { wide: false, has_null: b_has_null }, b_bool.valid[0], mut b_bool.ints[0], mut b_bool.high[0]) catch { e => fail row_source_scan_error("test", e) }
+    assert b_bool.ints[0][0] == 0 && b_bool.ints[0][1] == 1 && b_bool.ints[0][3] == 1 && b_bool.ints[0][4] == 0
+
+    // Overflow on a valid Timestamp(Second) row must fail identically in both flat and Arrow paths.
+    let ov_raw: Vec<u8> = []
+    ov_raw.push_u64_le(std.i64.MAX.to_u64())
+    let ov_spec = Column { field_id: 1, name: "ts", kind: .Int, loose: true }
+    let b_ov1 = Batch.for_spec(ScanSpec { columns: [ov_spec.clone()], ranges: [] })
+    let b_ov2 = Batch.for_spec(ScanSpec { columns: [ov_spec.clone()], ranges: [] })
+    let tov2: Vec<parquet.StrTable> = [parquet.StrTable.new()]
+    let amo2: Vec<u32> = []
+    let ago2: u64 = 0
+    let nbo: Vec<u8> = []
+    let ov_dt = arrow.DataType.Timestamp { unit: .Second, timezone: .None }
+    let r_flat: Result<(), rowsource.Error> = try rowsource.fill_prim_bytes(ov_dt, ov_raw, 0, 1, rowsource.PrimFlags { wide: false, has_null: false }, b_ov1.valid[0], mut b_ov1.ints[0], mut b_ov1.high[0])
+    let pa_ov: arrow.PrimitiveArray = arrow.PrimitiveArray.from_parts(ov_dt.clone(), arrow.Buffer.from_slice(ov_raw), arrow.NullBuffer.none(1), 0, 1)?
+    let r_arr: Result<(), rowsource.Error> = try rowsource.fill_arrow_col(0, rowsource.ColTarget { is_str: false, wide: false }, .Primitive(move pa_ov), 0, 1, 1, mut b_ov2.sel, mut b_ov2.ints, mut b_ov2.high, mut b_ov2.ids, mut b_ov2.has_nulls, mut b_ov2.valid, mut tov2, mut amo2, mut ago2, mut nbo)
+    assert r_flat is .Err(_) && r_arr is .Err(_)
+}

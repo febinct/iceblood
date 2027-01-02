@@ -103,6 +103,7 @@ iceblood inverts many functions into a range of the underlying column, so these 
 | `year(ts) = 2026 AND month(ts) = 5` | Range of `ts` |
 | `ts > now() - INTERVAL 7 DAY`, `epoch_ms(ts) < 1769904000000` | Range of `ts` |
 | `ts AT TIME ZONE 'America/New_York' >= ...`, `time_bucket(...)` | Range of `ts` |
+| `DATE '1970-01-01' + day::INTEGER = '2026-05-10'`, `epoch_ms(second * 1000) >= '2026-05-10'` | Value or range of `day` and `second`. Where file bounds or the type rule out an overflow, the comparison is replaced by one of the stored integer |
 | `user_id + 1 = 4243`, `user_id::VARCHAR = '4242'`, `coalesce(user_id, 0) = 4242` | Value of `user_id` |
 | `user_id IN (1, 7, 9)`, `user_id = 1 OR user_id = 9` | Each value |
 | `name LIKE 'abc%'`, `name ILIKE 'abc%'`, `lower(name) = 'abc'` | Prefix or value of `name` |
@@ -123,9 +124,9 @@ These read every file:
 ### Other query patterns
 
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are pruned before the main rewrite passes, and repeated queries over settled local or remote glob patterns overlap directory/listing revalidation with planning and execution.
-- **Top-N**: `ORDER BY ts DESC LIMIT 10` keeps queued row groups in a min-heap by best bound, starts with the row groups that have the earliest rows by their statistics whichever file they are in, drops all queued units past the current tenth row in one pass when the bar tightens, reads the sort column first, and fetches the other columns for the winners only.
+- **Top-N**: `ORDER BY ts DESC LIMIT 10` keeps queued row groups in a min-heap by best bound, starts with the row groups that have the earliest rows by their statistics whichever file they are in, drops all queued units past the current tenth row in one pass when the bar tightens, reads the sort column first, and fetches the other columns for the winners only. Sorting by a strictly monotonic conversion of an integer or a date, such as `epoch_ms(second * 1000)` or `day::TIMESTAMP`, does the same with the stored column if its bounds rule out an overflow.
 - **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files or whole Iceberg tables of Parquet files without deletes `min(x)` and `max(x)` of integers, dates, times, timestamps, decimals up to 18 digits, and functions that keep their order such as `year(x)`, matching Iceberg's Java library; bare `min(s)` and `max(s)` on plain `VARCHAR` columns also answer without scanning when Parquet footers mark the winning bound exact (`is_min_value_exact`/`is_max_value_exact`), reading at most 64 candidate footers for Iceberg tables. For plain local Parquet files, pre-reading all footers for partial metadata answers runs only when it drops a scan, removes a scanned column, or removes a `min`/`max` that would disable dictionary-run summing. Tables with wrong metadata bounds are repaired with `repair_table(repair_column_metrics => true)`.
-- **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, one of several or the only one, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
+- **`GROUP BY` a sorted column with `HAVING` or nested groupings**: Where row groups share few values of a whole-number, date, or decimal key, one of several or the only one, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. When the grouping is grouped again (one or more outer levels with only projections and filters in between) by a subset of its keys that still includes a clustered key, complete non-rival inner groups are fed straight into the worker's outer grouping(s) and outer `HAVING` bounds after each row group and discarded, leaving only overlapping boundary keys for the normal merge. No `ORDER BY` is needed.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join). Inner-join equalities that add or subtract exact integers, dates, or decimals of one scale across multiple tables (`e.i5 = a.i5 + b.i5 + c.i5 + d.i5`) move terms across `=` so any split of the region can hash-join (choosing bushy or left-deep splits by cost), using 64-bit wrapping keys while keeping the original equality in the residual. Joins that multiply rows share their deferred work across idle workers whenever row order is not required.
 
 ## Scan pruning pipeline
@@ -289,7 +290,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
 | `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
-| `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
+| `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Nested groupings whose outer keys are a subset of the inner keys (with projections and filters between) feed complete non-rival inner groups straight into the outer grouping(s) and outer `HAVING` after each row group and discard them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
 | `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined, and rows that `UNPIVOT` or a constant list repeats before they are, if the keys tell the elements apart. If a key also reads the row, as the values of an unpivot do, each element is grouped on its own, all from one scan. A table joined by ranges, as for running totals, is grouped by what the ranges read of it. Below `count(DISTINCT x)`, `min` and `max`, tables with repeated rows enter a join with one of each. `unnest([a, b])` takes elements by number instead of making lists |
@@ -312,7 +313,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `late-extremes` | The text that `arg_min`, `arg_max` or an ordered `first` and `last` give is read once a grouping has found the rows |
-| `late-joins` | The first rows of an order are found before the joins that only add columns to them |
+| `late-joins` | The first rows of an order are found before the joins that only add columns to them. A ranking with a limit, such as one by `fuse`, joins its best rows first, and the others only if too few of these have a match |
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
@@ -320,13 +321,13 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists and quantiles with a FILTER, or beside aggregates of texts, get a scan of their own |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
-| `one-scan` | A scan joined to a grouping of the same rows is read off the groups, if these fit in memory or the table is stored in the order of their key |
+| `one-scan` | A scan joined to a grouping of the same rows is read off the groups, if these fit in memory or the table is stored in the order of their key. In local files without that order, not where the other joins leave far fewer rows than there are keys |
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
 | `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
 | `pieces` | Groups that only another grouping reads stay in the partitions they were merged in, instead of being copied into one table |
 | `pivot` | Conditional aggregates that compare one column with constants, whatever else their conditions ask, are computed as a grouping by it and a pivot |
-| `plainly` | Filters said more plainly, so that they compare columns with constants |
+| `plainly` | Filters said more plainly, so that they compare columns with constants, and keys of a top-N that are conversions of stored integers as these |
 | `range-joins` | Inequality join predicates, also on differences such as `abs(a.x - b.x) < 5` and `date_diff('day', a.t, b.t) <= 7`, probe a build side sorted per key instead of filtering all pairs |
 | `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them, or a list of the first few is made |
 | `reads` | Chunks of local files that are used nearly whole are read into a buffer, of pages that the cache has only the headers, and page indexes and Bloom filters of files whose footer is in memory; unordered local Parquet scans with fewer files than workers also plan and decode guided row-group ranges in parallel from the shared footer. Without it all of them are mapped |
@@ -338,6 +339,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
 | `sort-elim` | Files that declare the order of an `ORDER BY`, also by monotonic functions of the sorted columns and behind joins, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
+| `stray-rows` | Occasional out-of-order rows in a single-key integer, date, or 64-bit decimal grouping are buffered aside so rising aggregation continues without hashing, and absorbed back into sorted stretches during the merge |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
 | `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. With `ORDER BY` a key of a small table and a limit, that table is read along with them. A small input of a left or anti join is read along with the build side before it |
@@ -345,6 +347,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
+| `wanted-partitions` | Windows followed by non-partition filters or dropped join keys first read only the partition and filter columns to collect distinct surviving partitions, then rerun the window with those partition keys pushed into the scan (plus a null-safe semi join when per-column keys overshoot or for NULLs, doubles, computed keys, or stored inputs) when few partitions survive. When the window has a single level of whole-partition totals (`whole-windows`) and the surviving rows are far fewer than their partitions, Pass 1 stores those rows, Pass 2 scans only partition and aggregate columns with the surviving partition keys (and null-safe semi join when needed) straight into a grouping without storing or sorting the partition rows, and the grouped totals are joined back to the stored rows |
 | `whole-windows` | Windows over whole partitions become groupings, which are joined to the rows where these are needed one by one |
 | `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
 | `winners` | The first rows of an order are found before their other columns are read, over one table |
@@ -353,7 +356,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 ### In-memory cache
 
-Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. On Linux, that part shrinks while a statement reads local files that fit in memory without it but not beside it, down to a sixteenth of `--cache-memory`: the system would otherwise read those files from disk in every run. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns, and up to a quarter of it checked posting lists and text lengths of [text indexes](search.md) for rankings (an eighth of an engine's share where engines share the cache). Uncompressed `DELTA_BINARY_PACKED` pages without nulls, which iceblood's own writes use for integers, are cached decoded, at 4 bytes a value where all of a page fit. On Linux, that part shrinks while a statement reads local files that fit in memory without it but not beside it, down to a sixteenth of `--cache-memory`: the system would otherwise read those files from disk in every run. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
 A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
 

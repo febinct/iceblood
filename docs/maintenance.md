@@ -90,7 +90,7 @@ CALL system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2
 - **Effect**: Expired snapshots can't be read, rolled back to, or used as the start of a changelog. Tag a snapshot to keep it: `ALTER TABLE sales.orders CREATE TAG audit AS OF VERSION <id> RETAIN 180 DAYS`.
 - **`clean_expired_metadata => true`** also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs.
 - **DuckDB spelling**: `CALL iceberg_expire_snapshots(table_name, older_than => ..., retain_last => ..., snapshot_ids => ...)` returns `(deleted_snapshots, retained_snapshots)`.
-- Active search index files are kept when the snapshots that created them expire.
+- Active search index files are kept when the snapshots that created them expire. In a catalog they then move to a new snapshot without file changes, which counts as retained.
 
 ## Removing orphan files
 
@@ -104,6 +104,8 @@ CALL system.remove_orphan_files(table => 'sales.orders');
 > [!WARNING]
 > Files that are newer than 24 hours can belong to a running statement, so `older_than` must lie further back. Don't store anything else under a table's location: this procedure deletes every file there that the table's metadata doesn't name.
 
+In a [SQL catalog](storage.md#iceberg-sql-catalogs-postgresql) the procedure fails if the metadata of another table or view of the database is in the table's directory. PyIceberg and Spark put tables there when a name is used again after a rename, and so did iceblood up to 0.5.1 if two sessions created the same name at once. `CREATE TABLE ... AS SELECT` from one of the two gives its rows a directory of their own. Files of tables that were dropped count as orphans.
+
 ## Rolling back
 
 ```sql
@@ -112,6 +114,8 @@ CALL system.rollback_to_timestamp('sales.orders', TIMESTAMP '2026-12-01 09:00:00
 ```
 
 `rollback_to_snapshot('sales.orders', <id>)` (or `iceberg_rollback_to_snapshot(sales.orders, <id>)`) does the same by id. Both accept only ancestors of the current snapshot, while `set_current_snapshot` accepts any. A rollback changes a pointer: no data is written or deleted, and the snapshots that were rolled back can be made current again until they expire.
+
+The table keeps its present columns. One that was added since is its default or `NULL` in the old rows, and so is one whose type an `ALTER COLUMN ... TYPE` changed by rewriting it, as that makes a new column. A snapshot with nulls in a column that is `NOT NULL` by now is refused, also as the place for a branch: `ALTER TABLE ... ALTER COLUMN c DROP NOT NULL` comes first.
 
 To check first, read the old state with [`VERSION AS OF`](tables.md#time-travel-and-branching).
 

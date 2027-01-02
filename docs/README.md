@@ -8,6 +8,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 |---|---|
 | [Getting started](getting-started.md) | Packages, build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
 | [Storage and catalogs](storage.md) | `init.sql`, `ATTACH`, SQL catalogs in PostgreSQL, examples for Polaris, Lakekeeper, Glue, S3 Tables, R2, Unity Catalog, and BigLake, connection checks, and cloud credentials |
+| [Attached databases (ADBC)](adbc.md) | `ATTACH ... (TYPE adbc)`: PostgreSQL, SQLite, DuckDB and other databases as read-only catalogs, drivers, pushdown, and `adbc_query` |
 
 ## Interfaces
 
@@ -60,7 +61,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [Tables](tables.md) | How writes work, DDL, loading, `UPDATE`/`DELETE`/`MERGE`, transactions, schema evolution, views, time travel, changelogs, and metadata tables |
 | [Table maintenance](maintenance.md) | Compaction, delete files, snapshot expiration, orphan files, rollback, importing tables, and a schedule |
 | [Parquet files](parquet.md) | Querying standalone Parquet files (`read_parquet`, globs, Hive partitioning) and writing with `COPY` |
-| [CSV files](csv.md) | Querying CSV files (`read_csv`, `sniff_csv`), dialect and type detection, and writing CSV and JSON with `COPY` |
+| [CSV files](csv.md) | Querying CSV files (`read_csv`, `sniff_csv`), dialect and type detection, and writing CSV, JSON and Arrow with `COPY` |
 | [JSON files](json.md) | Querying JSON and NDJSON files (`read_json`, `read_ndjson`), schema inference, and options |
 | [Excel files](xlsx.md) | Querying Excel workbooks (`read_xlsx`), ranges, sheet selection, and options |
 | [XML files](xml.md) | Querying XML files (`read_xml`, `read_xml_objects`), schema inference, and options |
