@@ -19,6 +19,20 @@ test "a query makes a table, and another replaces it" {
     }
 }
 
+test "a table with position deletes and a later partition spec gets another name" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table a (i int, s varchar) with ('format-version' = '2')")?
+        told_in(d, "alter table a set partitioned by (bucket(2, i))")?
+        told_in(d, "insert into a select range, 'x' from range(100)")?
+        told_in(d, "delete from a where i < 10")?
+        told_in(d, "call system.rewrite_table_path(table => 'a', source_prefix => '$d/a', target_prefix => '/elsewhere/a')")?
+        told_in(d, "alter table a rename to b")?
+        assert told_in(d, "select count(*), sum(i) from b")? == ["90|4905"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
 test "tables and views in a directory get other names" {
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let d: str = new_dir()
@@ -556,6 +570,26 @@ test "fields that are only ever null are numbers in a new table" {
         told_in(d, "create table t as select {'a': null, 'b': 2} s, [null] l, [] e, map {'k': null} m")?
         told_in(d, "insert into t values ({'a': 3, 'b': 4}, [5], [6], map {'k': 7})")?
         assert told_in(d, "select s, l, e, m from t order by s.b")? == ["{'a': NULL, 'b': 2}|[NULL]|[]|{k=NULL}", "{'a': 3, 'b': 4}|[5]|[6]|{k=7}"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "the snapshot of a rewritten column has the column as it is afterwards" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a int, b int) with ('format-version' = '3')")?
+        told_in(d, "insert into t values (1, 10)")?
+        told_in(d, "alter table t create tag before")?
+        told_in(d, "alter table t alter column b type varchar using 'n' || b")?
+        told_in(d, "alter table t create tag after")?
+        assert told_in(d, "from t version as of 'after'")? == ["1|n10"]
+        assert told_in(d, "select b || '!' from t version as of 'after'")? == ["n10!"]
+        assert told_in(d, "from t version as of 'before'")? == ["1|10"]
+        // Also among other changes of a transaction, whose own snapshots keep their columns.
+        assert numbered_in(d, "begin; insert into t values (2, 'x'); alter table t alter column b type int using length(b); insert into t values (3, 7); commit")? == ""
+        let ids: Vec<str> = [r[0..r.find("|") ?? 0].clone() for r in told_in(d, "call ancestors_of('t')")?]
+        assert [told_in(d, "from t version as of ${ids[k]} order by a")? for k in 0..3] == [["1|3", "2|1", "3|7"], ["1|3", "2|1"], ["1|n10", "2|x"]]
+        assert told_in(d, "from t order by a")? == ["1|3", "2|1", "3|7"]
         std.sys.Fs.remove_tree(d)?
     }
 }

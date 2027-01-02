@@ -8,10 +8,12 @@ pub enum Relation {
     Table(tabular.Table)
     /// A table whose data files that may matter are known. `seen` counts those they were picked from.
     Listed { table: tabular.Table, files: Vec<tabular.Entry>, seen: u64 }
+    /// A row-producing table source driven through `rowsource.Runtime`.
+    Rows(Box<RowScan>)
 }
 
 /// Scans `rel`. See [[run_plan]].
-pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
+pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable + std.Storable>(
     rel: Relation, spec: ScanSpec, pool: objstore.Pool, opt: ScanOptions, shared: C, sink: S,
 ) -> ScanResult<S> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
@@ -24,7 +26,7 @@ pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 
 /// Scans several relations side by side, each with its own spec and sink. See [[run_plans]]. Takes what is in `specs`, and gives back
 /// only their sets of keys, for a caller that has to scan again.
-pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
+pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable + std.Storable>(
     move rels: Vec<Relation>, mut specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions, shared: C, sinks: Vec<S>,
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
     requires rels.len() == specs.len() && rels.len() == sinks.len()
@@ -36,22 +38,80 @@ pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 }
 
 /// Like [[run_all]], returning any shared-page mappings that sinks still refer to in `out_maps`.
-pub fn run_all_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
+pub fn run_all_mapped<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable + std.Storable>(
     move rels: Vec<Relation>, mut specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions, shared: C, sinks: Vec<S>, mut out_maps: Vec<std.ReadMap>,
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
     requires rels.len() == specs.len() && rels.len() == sinks.len()
 {
     let _ = unit_bytes(opt)?
-    let given: Vec<ScanSpec> = []
-    for s in mut specs { given.push(std.mem.replace<ScanSpec>(mut s, ScanSpec { columns: [], ranges: [] })) }
-    let planning: u64 = pool.trace.begin("plan scan")
-    let plans: Vec<Plan> = plan_relations(move rels, move given, pool, opt)?
-    fetch_more(mut plans, pool.cache)
-    pool.trace.end(planning)
-    let out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans_mapped<C, S>(plans, pool, shared, sinks, mut out_maps)
-    for p in mut plans { p.sets.give_back(pool.keys) }
-    for i in 0..plans.len() { specs[i].members = std.mem.replace<Vec<Members>>(mut plans[i].spec.members, []) }
-    out?
+    if !rels.any(|r: Relation| -> bool { r is .Rows(_) }) {
+        let given: Vec<ScanSpec> = []
+        for s in mut specs { given.push(std.mem.replace<ScanSpec>(mut s, ScanSpec { columns: [], ranges: [] })) }
+        let planning: u64 = pool.trace.begin("plan scan")
+        let plans: Vec<Plan> = plan_relations(move rels, move given, pool, opt)?
+        fetch_more(mut plans, pool.cache)
+        pool.trace.end(planning)
+        let out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans_mapped<C, S>(plans, pool, shared, sinks, mut out_maps)
+        for p in mut plans { p.sets.give_back(pool.keys) }
+        for i in 0..plans.len() { specs[i].members = std.mem.replace<Vec<Members>>(mut plans[i].spec.members, []) }
+        return out?
+    }
+    let n: u64 = rels.len()
+    let file_idx: Vec<u64> = []
+    let file_rels: Vec<Relation> = []
+    let file_specs: Vec<ScanSpec> = []
+    let file_sinks: Vec<S> = []
+    let row_idx: Vec<u64> = []
+    let row_scans: Vec<RowScan> = []
+    let row_specs: Vec<ScanSpec> = []
+    let row_sinks: Vec<S> = []
+    let rel_vec: Vec<Relation> = move rels
+    for i in 0..n {
+        let rel_i: Relation = std.mem.replace<Relation>(mut rel_vec[i], .Files([]))
+        let sk_i: S = sinks[i].fork()
+        match move rel_i {
+            .Rows(rs) => {
+                row_idx.push(i)
+                row_scans.push(rs.view().to_owned())
+                row_specs.push(specs[i].clone())
+                row_sinks.push(move sk_i)
+            }
+            other => {
+                file_idx.push(i)
+                file_rels.push(move other)
+                file_specs.push(std.mem.replace<ScanSpec>(mut specs[i], ScanSpec { columns: [], ranges: [] }))
+                file_sinks.push(move sk_i)
+            }
+        }
+    }
+    let results: Vec<Option<ScanResult<S>>> = [.None for _ in 0..n]
+    if file_rels.len() > 0 {
+        let planning: u64 = pool.trace.begin("plan scan")
+        let plans: Vec<Plan> = plan_relations(move file_rels, move file_specs, pool, opt)?
+        fetch_more(mut plans, pool.cache)
+        pool.trace.end(planning)
+        let f_out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans_mapped<C, S>(plans, pool, shared, file_sinks, mut out_maps)
+        for p in mut plans { p.sets.give_back(pool.keys) }
+        for j in 0..plans.len() { specs[file_idx[j]].members = std.mem.replace<Vec<Members>>(mut plans[j].spec.members, []) }
+        let f_done: Vec<ScanResult<S>> = f_out?
+        let j: u64 = 0
+        for r in move f_done {
+            results[file_idx[j]] = .Some(move r)
+            j += 1
+        }
+    }
+    for j in 0..row_scans.len() {
+        let rs: RowScan = std.mem.replace<RowScan>(mut row_scans[j], RowScan { name: "", source: rowsource.SourceId { handle: 0, abilities: 0 }, urls: [], options: [], schema: [], col_indices: [] })
+        let sk: S = row_sinks[j].fork()
+        let res: ScanResult<S> = run_row_scan<C, S>(rs, row_specs[j], pool, opt, shared, sk)?
+        results[row_idx[j]] = .Some(move res)
+    }
+    let final_out: Vec<ScanResult<S>> = Vec.with_capacity<ScanResult<S>>(n)
+    for slot in move results {
+        let .Some(r) = move slot else { fail nothing_ran() }
+        final_out.push(move r)
+    }
+    final_out
 }
 
 /// The deletes of all relations are read in one round. One relation after the other would start each scan a round trip later.
@@ -70,6 +130,7 @@ priv fn plan_relations(move rels: Vec<Relation>, move specs: Vec<ScanSpec>, pool
                 b.seen = .Some(seen)
                 b
             }
+            .Rows(_) => fail .Table { url: "", error: .Unsupported { what: "row source passed to file planner" } }
         }
         bare.push(move b)
     }
@@ -290,6 +351,21 @@ pub fn remembered(urls: Vec<str>, pool: objstore.Pool) -> Option<(Vec<tabular.Ta
         let t: tabular.Table = iceberg.parse_metadata(s.doc, .None) catch { tabular.Error.Corrupt { .. } | tabular.Error.Unsupported { .. } => return .None }
         if is_misplaced(t, dir) { return .None }
         out.push(move t)
+        ds.push(if is_metadata_file(dir) { .Named { url: s.url.clone(), doc: s.doc.clone() } } else if s.hinted { .Hint { dir: dir.clone(), hint: s.hint.clone(), url: s.url.clone(), doc: s.doc.clone() } } else { .Listing { dir: dir.clone(), names: s.names.clone(), url: s.url.clone(), doc: s.doc.clone() } })
+    }
+    .Some((move out, move ds))
+}
+
+/// The metadata file that each of `urls` was last read from, with its URL, and the assumptions to validate (see
+/// [[objstore.Pool.validate]]), as [[remembered]] has them. `.None` on any miss.
+pub fn remembered_metadata(urls: Vec<str>, pool: objstore.Pool) -> Option<(Vec<(str, Vec<u8>)>, Vec<objstore.Assumption>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let ds: Vec<objstore.Assumption> = []
+    for u in urls {
+        let dir: str = if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u.clone() }
+        let .Some(s) = pool.last_seen(dir) else { return .None }
+        if s.doc.len() == 0 { return .None }
+        out.push((s.url.clone(), s.doc.clone()))
         ds.push(if is_metadata_file(dir) { .Named { url: s.url.clone(), doc: s.doc.clone() } } else if s.hinted { .Hint { dir: dir.clone(), hint: s.hint.clone(), url: s.url.clone(), doc: s.doc.clone() } } else { .Listing { dir: dir.clone(), names: s.names.clone(), url: s.url.clone(), doc: s.doc.clone() } })
     }
     .Some((move out, move ds))
@@ -770,6 +846,11 @@ priv fn finish_plans(move bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
     out
 }
 
+/// Whether `p` restricts `filename` to a list of exact URLs.
+priv fn names_files(p: tabular.Pred) -> bool {
+    p.field_id == tabular.FILE_ID && p.names.len() > 0 && !p.only_null && p.any_of.len() == 0
+}
+
 priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
@@ -825,12 +906,22 @@ priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>,
     if spec.only is .Some(only) { data = [e.clone() for e in data if only.any(|x: FileRows| -> bool { x.url == e.url })] }
     // `filename` is a file's own URL in every row, so a list of them names the files to read. This runs after the listing,
     // which other statements share and complete by bounds alone (`iceberg.refilter`), and after row offsets.
+    let named: bool = false
     for p in preds {
-        if p.field_id != tabular.FILE_ID || p.names.len() == 0 || p.only_null || p.any_of.len() > 0 { continue }
+        if !names_files(p) { continue }
+        named = true
+        let by_name: Map<Vec<u8>, bool> = Map.new()
+        for x in p.names { by_name.insert(x.clone(), true) }
         let n: u64 = data.len()
-        data = [e.clone() for e in data if p.names.any(|x: Vec<u8>| -> bool { x == std.bytes.of_str(e.url) })]
+        data = [e.clone() for e in data if by_name.contains(std.bytes.of_str(e.url))]
         ps.files_pruned += n - data.len()
         stats.files_pruned = ps.files_pruned
+    }
+    if named {
+        preds = [p.clone() for p in preds if !names_files(p)]
+        for c in mut spec.columns {
+            if c.field_id == tabular.FILE_ID && !c.output { c.one_of = [] }
+        }
     }
     // `whole` lists files without rows too, as a DELETE takes them out of the table.
     if !spec.whole && deletes.len() > 0 && opt.takes(.Skip) {
@@ -911,6 +1002,23 @@ priv fn plan_bare(move t: tabular.Table, move known: Option<Vec<tabular.Entry>>,
         files.push(move f)
     }
     if spec.parted is .Some(c) { if !set_group_rivals(mut files, spec, pool)? { set_rivals(mut files, t, data, spec, c) } }
+    // Every surviving file whose per-file constant (plain-file `filename`, Hive partition) is already in `one_of`
+    // needs no per-row string test when the column is not in the output.
+    if !spec.blind {
+        for c in 0..spec.columns.len() {
+            if spec.columns[c].one_of.len() == 0 || spec.columns[c].output { continue }
+            if files.len() == 0 {
+                spec.columns[c].one_of = []
+                continue
+            }
+            if !files.all(|f: DataFile| -> bool { f.same[c] }) { continue }
+            let by_name: Map<Vec<u8>, bool> = Map.new()
+            for x in spec.columns[c].one_of { by_name.insert(x.clone(), true) }
+            if files.all(|f: DataFile| -> bool { f.absent[c] is .Text(x) && by_name.contains(x) }) {
+                spec.columns[c].one_of = []
+            }
+        }
+    }
     let p: Plan = plan_bound(move files, move spec, opt)
     stats.answered = answered
     p.stats = stats

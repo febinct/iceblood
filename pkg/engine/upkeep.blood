@@ -209,17 +209,22 @@ priv fn maintain(j: Job, t: sql.Upkeep, mut lake: Lake, pool: objstore.Pool) -> 
         }
         .MakeRef { make } => {
             let o: ledger.Open = open_whole(make.name, mut lake, pool)?
+            check_commit_own(lake, make.name)?
             let r = ledger.Ref { name: make.ref.clone(), branch: make.branch, snapshot: make.snapshot ?? -1, keep_count: make.keep_count, keep_age: make.keep_age, ref_age: make.ref_age }
-            ledger.make_ref(mut o, ledger.NewRef { ref: move r, placed: make.snapshot is .Some(_), create: make.create, replace: make.replace, absent: make.absent }, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            // A tag is read with the columns of its snapshot.
+            let checked: Option<ledger.Checked> = if make.branch && make.snapshot is .Some(id) { .Some(fitting(j, o, id, mut lake, pool)?) } else { .None }
+            ledger.make_ref(mut o, ledger.NewRef { ref: move r, placed: make.snapshot is .Some(_), create: make.create, replace: make.replace, absent: make.absent }, mut lake.rest, pool, checked) catch { e => fail ledger_error(e) }
             nothing(j, pool)?
         }
         .DropRef { name, branch, ref, absent } => {
             let o: ledger.Open = open_whole(name, mut lake, pool)?
+            check_commit_own(lake, name)?
             ledger.drop_ref(mut o, ref, branch, absent, mut lake.rest, pool) catch { e => fail ledger_error(e) }
             nothing(j, pool)?
         }
         .Order { name, keys } => {
             let o: ledger.Open = open_whole(name, mut lake, pool)?
+            check_commit_own(lake, name)?
             let fs: Vec<ledger.SortField> = sort_fields(j, o, keys)?
             ledger.set_order(mut o, fs, mut lake.rest, pool) catch { e => fail ledger_error(e) }
             nothing(j, pool)?
@@ -261,26 +266,27 @@ priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objst
     if p.name == "create_changelog_view" { return changelog_view(j, g, mut lake, pool)? }
     let o: ledger.Open = open_kept(p, g, mut lake, pool)?
     match p.name {
-        "rollback_to_snapshot" | "iceberg_rollback_to_snapshot" => moved_rows(mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
+        "rollback_to_snapshot" | "iceberg_rollback_to_snapshot" => moved_rows(j, mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
         "rollback_to_timestamp" => {
             let .Some(at) = g.time("timestamp", j, pool)? else { fail g.bad("timestamp", "given") }
-            moved_rows(mut o, .Before { at: at }, mut lake, pool)?
+            moved_rows(j, mut o, .Before { at: at }, mut lake, pool)?
         }
         "set_current_snapshot" => {
             if g.has("snapshot_id") == g.has("ref") { fail said("set_current_snapshot takes either snapshot_id or ref") }
             let to: ledger.Target = if g.text("ref")? is .Some(r) { ledger.Target.Named { ref: r } } else { ledger.Target.Snapshot { id: g.wanted_number("snapshot_id")? } }
-            moved_rows(mut o, to, mut lake, pool)?
+            moved_rows(j, mut o, to, mut lake, pool)?
         }
         "cherrypick_snapshot" | "publish_changes" => {
             let wap: str = if p.name == "publish_changes" { g.wanted_text("wap_id")? } else { "" }
             let id: i64 = if wap.len() == 0 { g.wanted_number("snapshot_id")? } else { ledger.staged_as(o, wap) catch { e => fail ledger_error(e) } }
-            let now: i64 = ledger.cherry_pick(mut o, id, mut lake.rest, pool) catch { e => fail ledger_error(e) }
-            [[number_cell(id), number_cell(now)]]
+            [[number_cell(id), number_cell(cherry_pick_checked(j, o, id, mut lake, pool)?)]]
         }
         "fast_forward" => {
             let branch: str = g.wanted_text("branch")?
             let to: str = g.wanted_text("to")?
-            let (was, now) = ledger.fast_forward(mut o, branch, to, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            let goal: i64 = ledger.pick_target(o, .Named { ref: to.clone() }) catch { e => fail ledger_error(e) }
+            let checked: ledger.Checked = fitting(j, o, goal, mut lake, pool)?
+            let (was, now) = ledger.fast_forward(mut o, branch, to, mut lake.rest, pool, .Some(checked)) catch { e => fail ledger_error(e) }
             [[text_cell(branch), maybe_cell(was), number_cell(now)]]
         }
         "ancestors_of" => {
@@ -350,8 +356,41 @@ pub fn CallArgs.wanted_number(g: CallArgs, name: str) -> i64 fails { Error } { i
 
 pub fn CallArgs.wanted_text(g: CallArgs, name: str) -> str fails { Error } { if g.text(name)? is .Some(s) { s } else { fail g.bad(name, "given") } }
 
-priv fn moved_rows(mut o: ledger.Open, to: ledger.Target, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
-    let (was, now) = ledger.set_current(mut o, to, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+/// Applies what snapshot `id` did on top of the current one of `o`, unless the rows then break a constraint: they were written before others that
+/// are there now, and maybe before the constraint. Returns the current snapshot afterwards.
+priv fn cherry_pick_checked(j: Job, o: ledger.Open, id: i64, mut lake: Lake, pool: objstore.Pool) -> i64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let since: u64 = std.sys.Clock.now()
+    let t: ledger.Open = o.clone()
+    let k: u64 = 0
+    loop {
+        let checked: Option<ledger.Checked> = .Some(fitting(j, t, id, mut lake, pool)?)
+        if t.table.rules.len() == 0 || t.is_held() || t.branch.len() > 0 { return ledger.cherry_pick(mut t, id, mut lake.rest, pool, checked) catch { e => fail ledger_error(e) } }
+        k += 1
+        // Nobody else sees the rows before they are checked.
+        let held: Vec<ledger.Open> = [t.hold()]
+        let done: Result<i64, Error> = try {
+            let now: i64 = ledger.cherry_pick(mut held[0], id, mut lake.rest, pool, checked) catch { e => fail ledger_error(e) }
+            for r in held[0].table.rules { if is_key(r) { key_differs(j, held[0], r, [], mut lake, pool)? } else { all_meet(j, held[0], r, mut lake, pool)? } }
+            ledger.commit_held(mut held, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            now
+        }
+        match done {
+            .Ok(now) => return now,
+            .Err(e) => {
+                // The files may be in the table.
+                if !(e is .Ledger { error: .Unsure { .. } }) { ledger.forget_held(held, pool) }
+                if !(e is .Ledger { error: .Conflict { .. } }) || k >= KEY_TRIES && !ledger.in_time(since) { fail e.clone() }
+            }
+        }
+        ledger.wait_turn() catch { e => fail ledger_error(e) }
+        t = t.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    }
+}
+
+priv fn moved_rows(j: Job, mut o: ledger.Open, to: ledger.Target, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let id: i64 = ledger.pick_target(o, to) catch { e => fail ledger_error(e) }
+    let checked: ledger.Checked = fitting(j, o, id, mut lake, pool)?
+    let (was, now) = ledger.set_current(mut o, to, mut lake.rest, pool, .Some(checked)) catch { e => fail ledger_error(e) }
     [[maybe_cell(was), number_cell(now)]]
 }
 

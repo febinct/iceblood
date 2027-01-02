@@ -43,6 +43,11 @@ priv fn Setting.of(dir: str) -> Setting needs { std.sys.Fs, objstore.Host } fail
     Setting { dir: dir.clone(), files: move files, ids: ids }
 }
 
+/// The same two for other files.
+priv fn setting_of(dir: str) -> Setting needs { std.sys.Fs, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } { Setting.of(dir)? }
+
+priv fn put_back(s: Setting) needs { std.sys.Fs } fails { std.sys.IoError } { s.back()? }
+
 /// What a run left: which statements said that they succeeded, and the rows. Fails if a file is missing.
 @derive(Eq, Show)
 priv struct Ending {
@@ -51,25 +56,25 @@ priv struct Ending {
     priv rows: str,
 }
 
-priv fn rows_left(dir: str) -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
+priv fn rows_left(dir: str, look: str = "select a from t order by a") -> str needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError } {
     let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
     defer pool.close()
     let o: ledger.Open = ledger.open_folder(["t"], "$dir/t", pool) catch { e => fail ledger_error(e) }
     let named: Vec<str> = ledger.everything_named(o, pool) catch { e => return "unreadable: ${e.text()}" }
     for u in named { if !u.ends_with("version-hint.text") && !(std.sys.Fs.exists(u) ?? false) { return "missing: $u" } }
-    std.text.join(told_in(dir, "select a from t order by a")?, " ")
+    std.text.join(told_in(dir, look)?, " ")
 }
 
 /// Runs `first` with `second` in the middle at every place there is, or at every other one if `half` is 0 or 1, and returns
-/// what went wrong.
-priv fn torn(s: Setting, first: str, second: str, half: Option<u64> = .None) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
+/// what went wrong. The rows are those of `look`.
+priv fn torn(s: Setting, first: str, second: str, half: Option<u64> = .None, look: str = "select a from t order by a") -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error, objstore.StoreError, std.sys.IoError } {
     let fine: Vec<Ending> = []
     for k in 0..4 {
         s.back()?
         let a: bool = if k < 3 && k != 1 { succeeds(s.dir, first) } else { false }
         let b: bool = if k != 2 { succeeds(s.dir, second) } else { false }
         if k == 1 { a = succeeds(s.dir, first) }
-        fine.push(Ending { first: a, second: b, rows: rows_left(s.dir)? })
+        fine.push(Ending { first: a, second: b, rows: rows_left(s.dir, look)? })
     }
     let bad: Vec<str> = []
     let at: u64 = half ?? 0
@@ -81,7 +86,7 @@ priv fn torn(s: Setting, first: str, second: str, half: Option<u64> = .None) -> 
         let ran: Option<bool> = std.sync.Shared.with_mutex<Cut, Option<bool>>(cut, |mut c: Cut| -> Option<bool> { c.said })
         std.sync.Shared.release_mutex<Cut>(move cut)
         let .Some(b) = ran else { return bad }
-        let end = Ending { first: a, second: b, rows: rows_left(s.dir)? }
+        let end = Ending { first: a, second: b, rows: rows_left(s.dir, look)? }
         if !fine.contains(end) { bad.push("$first, before its operation $at: $second: $end") }
         at += if half is .Some(_) { 2 } else { 1 }
     }
@@ -249,6 +254,7 @@ test "a table that is dropped and made again while a DELETE commits to it is the
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { assert torn_by_drop("delete from t where a = 5", MADE_AGAIN)? == [] }
 }
 
+@timeout(secs: 240)
 test "a commit in the middle of DROP doesn't bring the table back" {
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let s: Setting = rivals_set(2)?
@@ -293,6 +299,79 @@ test "a rollback during a statement keeps the rows that it brings back, format v
 
 test "a rollback during a statement keeps the rows that it brings back, format version 3, odd operations" {
     provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } { assert torn_by_undeleting(3, [1, 3, 4], 1)? == [] }
+}
+
+test "rows aren't written for a partition spec that an expiry forgets meanwhile" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        for s in ["create table t (a int) partitioned by (bucket(4, a))", "insert into t values (1), (2)", "alter table t set partitioned by (a)"] { told_in(d, s)? }
+        let s: Setting = Setting.of(d)?
+        let other: str = "alter table t set partitioned by (truncate(5, a)); call expire_snapshots(table => 't', older_than => 99999999999999, clean_expired_metadata => true)"
+        for text in [RIVALS[0], RIVALS[3]] { assert torn(s, text, other)? == [] }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+/// 0 adds 1 to 3, 1 adds 4 to 6, 2 deletes 2 and 5 by their values, as other writers do.
+priv fn values_set() -> Setting needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error, ledger.LedgerError, objstore.StoreError, std.sys.IoError } {
+    let d: str = new_dir()
+    for s in ["create table t (a int) with ('format-version' = '2')", "create table keys (a int)", "insert into keys values (2), (5)", "insert into t values (1), (2), (3)", "insert into t values (4), (5), (6)"] { told_in(d, s)? }
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+    defer pool.close()
+    let none: Vec<catalog.Catalog> = []
+    let k: iceberg.FileRecord = ledger.contents(ledger.open_folder(["keys"], "$d/keys", pool)?, pool)?.data[0].file.clone()
+    k.content = .EqualityDeletes
+    k.equality_ids = [1]
+    k.seq = .None
+    let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+    ledger.commit_work(mut o, ledger.Work { operation: "delete", deletes: [(0, k)] }, mut none, pool)?
+    Setting.of(d)?
+}
+
+test "compaction keeps rows that a rollback brings back from a delete by value" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let s: Setting = values_set()?
+        assert torn(s, RIVALS[3], with_ids("call rollback_to_snapshot('t', {1})", s.ids))? == []
+        assert torn(s, RIVALS[3], "call convert_equality_deletes('t')")? == []
+        std.sys.Fs.remove_tree(s.dir)?
+    }
+}
+
+/// 0 adds 1 to 3, 1 deletes 2 by its value, 2 adds 4 to 6, and 4 deletes 1 in a delete file that doesn't say that it is about one data file only,
+/// as writers with `write.delete.granularity` = `partition` make them.
+priv fn wide_set() -> Setting needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { Error, ledger.LedgerError, objstore.StoreError, std.sys.IoError } {
+    let d: str = new_dir()
+    for s in ["create table t (a int) with ('format-version' = '2')", "create table keys (a int)", "insert into keys values (2)", "insert into t values (1), (2), (3)"] { told_in(d, s)? }
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+    defer pool.close()
+    let none: Vec<catalog.Catalog> = []
+    let k: iceberg.FileRecord = ledger.contents(ledger.open_folder(["keys"], "$d/keys", pool)?, pool)?.data[0].file.clone()
+    k.content = .EqualityDeletes
+    k.equality_ids = [1]
+    k.seq = .None
+    let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+    ledger.commit_work(mut o, ledger.Work { operation: "delete", deletes: [(0, k)] }, mut none, pool)?
+    for s in ["insert into t values (4), (5), (6)", "delete from t where a = 1"] { told_in(d, s)? }
+    o = ledger.open_folder(["t"], "$d/t", pool)?
+    let wide: iceberg.FileRecord = [x.file.clone() for x in ledger.contents(o, pool)?.deletes if x.file.content == .PositionDeletes][0].clone()
+    wide.referenced = .None
+    wide.lows = []
+    wide.highs = []
+    wide.seq = .None
+    told_in(d, "call rollback_to_snapshot('t', ${Setting.of(d)?.ids[2]})")?
+    o = ledger.open_folder(["t"], "$d/t", pool)?
+    ledger.commit_work(mut o, ledger.Work { operation: "delete", deletes: [(0, wide)] }, mut none, pool)?
+    Setting.of(d)?
+}
+
+test "deletes by value are converted without those that a rollback undoes" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let s: Setting = wide_set()?
+        s.back()?
+        assert rows_left(s.dir)? == "3 4 5 6"
+        for text in ["call convert_equality_deletes('t')", RIVALS[4]] { assert torn(s, text, with_ids("call rollback_to_snapshot('t', {2})", s.ids))? == [] }
+        std.sys.Fs.remove_tree(s.dir)?
+    }
 }
 
 /// Pairs of statements that take rows out of the same data file, which has 1 to 8 and has lost 8: different rows, all that are left

@@ -18,6 +18,7 @@ priv const PAST_ORDER: u32 = 128
 priv struct PastState {
     priv mask: u32 = 0,
     priv refs: Vec<str> = [],
+    priv specs: Vec<i64> = [],
 }
 
 priv fn need_bit(n: Need) -> u32 {
@@ -30,7 +31,7 @@ priv fn need_bit(n: Need) -> u32 {
         .Spec { .. } => PAST_SPEC,
         .LastPart { .. } => PAST_LAST_PART,
         .Order { .. } => PAST_ORDER,
-        .At { .. } => 0,
+        .At { .. } | .SpecThere { .. } => 0,
     }
 }
 
@@ -38,6 +39,8 @@ priv fn past_is_past(s: PastState, n: Need) -> bool {
     if (s.mask & PAST_NEW) != 0 { return true }
     match n {
         .At { ref, .. } => s.refs.contains(ref),
+        // The transaction may have made the spec itself.
+        .SpecThere { id } => (s.mask & PAST_LAST_PART) != 0 || s.specs.contains(id),
         _ => (s.mask & need_bit(n)) != 0,
     }
 }
@@ -45,6 +48,7 @@ priv fn past_is_past(s: PastState, n: Need) -> bool {
 priv fn past_note_need(mut s: PastState, n: Need) {
     match n {
         .At { ref, .. } => if !s.refs.contains(ref) { s.refs.push(ref.clone()) },
+        .SpecThere { id } => if !s.specs.contains(id) { s.specs.push(id) },
         _ => { s.mask |= need_bit(n) }
     }
 }
@@ -72,6 +76,7 @@ priv fn past_note_update(mut s: PastState, u: Update) {
 priv fn past_absorb(mut s: PastState, other: PastState) {
     s.mask |= other.mask
     for r in other.refs { if !s.refs.contains(r) { s.refs.push(r.clone()) } }
+    for id in other.specs { if !s.specs.contains(id) { s.specs.push(id) } }
 }
 
 /// What the commits of a transaction to one table come to.
@@ -217,6 +222,38 @@ pub fn Open.pin(mut o: Open) {
     }
 }
 
+/// Gives the snapshot that the transaction made last the columns that the table has by now, as if they had been there before it. It is for a
+/// statement that adds a column, fills it and then changes it: whoever reads that snapshot by its id or through a tag gets the columns that it names.
+pub fn Open.newest_in_present_schema(mut o: Open) fails { LedgerError } {
+    let .Some(id) = snapshot_id(o) else { return }
+    if o.held.len() == 0 { return }
+    newest_in(mut o.held[0], mut o.doc, id) catch { _ => fail bad_metadata(o.url) }
+}
+
+priv fn newest_in(mut p: Pending, mut d: Doc, id: i64) fails { std.json.Bad } {
+    let kept: Vec<Update> = []
+    let last: Vec<Update> = []
+    for u in p.updates {
+        match u {
+            .AddSnapshot { snapshot } if entry_snapshot(snapshot) == id => {
+                let s: Doc = Doc.parse(snapshot)?
+                s.set("schema-id", "${d.long("current-schema-id") ?? 0}")
+                p.cur_snap = s.encode()
+                last.push(.AddSnapshot { snapshot: p.cur_snap.clone() })
+            }
+            // It follows the schema that it names, and so does what makes it current.
+            .SetMain { snapshot } if snapshot == id && last.len() > 0 => last.push(u.clone()),
+            _ => kept.push(u.clone()),
+        }
+    }
+    if last.len() == 0 { return }
+    kept.append_cloned(last)
+    p.updates = move kept
+    p.gen += 1
+    let all: Vec<str> = [if entry_snapshot(s) == id { p.cur_snap.clone() } else { s.clone() } for s in d.list("snapshots")?]
+    d.set("snapshots", "[${std.text.join(all, ",")}]")
+}
+
 /// Does `updates` to `o` alone, and keeps them for later.
 priv fn hold_back(mut o: Open, needs_: Vec<Need>, updates: Vec<Update>) needs { std.sys.Clock } fails { LedgerError } {
     if o.held.len() == 0 { o.held.push(Pending {}) }
@@ -281,7 +318,8 @@ priv fn record_held(mut o: Open, old_snap: Option<i64>, old_next_row: Option<i64
 pub fn Open.wrote(mut o: Open, w: Work, files: Vec<str>, again: bool) {
     if o.held.len() == 0 { return }
     o.held[0].files.append_cloned(files)
-    for f in w.added { o.held[0].files.push(f.url.clone()) }
+    // Those of a snapshot that is picked stay its own, whatever comes of this.
+    if w.picked is .None { for f in w.added { o.held[0].files.push(f.url.clone()) } }
     let seen_del: Vec<str> = []
     for (_, f) in w.deletes {
         if !seen_del.contains(f.url) {
@@ -324,7 +362,8 @@ priv fn commit_as_held(mut os: Vec<Open>, mut cat: Vec<catalog.Catalog>, pool: o
     if os[0].home.clone() is .Folder { dir, version } {
         if os.len() > 1 { fail .Unsupported { what: "changing several tables at once without a catalog" } }
         let t: tabular.Table = os[0].table.clone()
-        return publish_in_place(mut os[0], move t, dir, version, pool)?
+        let files: Vec<str> = if version == 0 { os[0].held[0].files.clone() } else { [] }
+        return publish_in_place(mut os[0], move t, dir, version, files, pool)?
     }
     let xs: Vec<Asking> = []
     for i in 0..os.len() {
@@ -342,7 +381,7 @@ priv fn reopen_latest(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Poo
         .Folder { dir, .. } => open_folder(o.name, dir, pool)?,
     }
     let (was, is_): (Option<str>, Option<str>) = (o.doc.text("table-uuid"), now.doc.text("table-uuid"))
-    if was != .None && is_ != .None && was != is_ { fail .Conflict { name: o.name.clone() } }
+    if was != .None && is_ != .None && was != is_ || has_moved_on(o, now) { fail .Conflict { name: o.name.clone() } }
     now.branch = o.branch.clone()
     now.spec = o.spec
     now.roots = o.roots.clone()
@@ -355,9 +394,11 @@ priv fn reopen_latest(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Poo
 priv fn on_top(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     if o.held.len() == 0 { return o.clone() }
     if (o.held[0].past.mask & PAST_NEW) != 0 { fail .Exists { name: o.name.clone() } }
+    // Its files were taken away.
+    if is_first(o) { fail .Conflict { name: o.name.clone() } }
     let now: Open = reopen_latest(o, mut cat, pool)?
     let same: bool = match (o.home, now.home) { (.Folder { version: a, .. }, .Folder { version: b, .. }) => a == b, _ => !has_moved(now, o.held[0].needs_, o.held[0].updates) && !outrun(now, o.held[0].updates) }
-    if same && !o.held[0].late && !o.held[0].needs_.any(|n: Need| -> bool { n is .Schema { id } && id != schema_id(now) }) { return o.clone() }
+    if same && !o.held[0].late && !o.held[0].needs_.any(|n: Need| -> bool { n is .Schema { id } && id != schema_id(now) || n is .Spec { id } && id != default_spec(now) || n is .SpecThere { id } && now.table.spec(id.to_i32()) is .None }) { return o.clone() }
     if !can_move(o.held[0]) { fail .Conflict { name: o.name.clone() } }
     if o.held[0].works.any(|w: Work| -> bool { w.added.len() > 0 }) && now_requires(o, now) { fail .Conflict { name: o.name.clone() } }
     // Rows of the transaction get other ids there, but those that it changed again have the ids from here in their files.
@@ -380,6 +421,15 @@ priv fn changes_own(works: Vec<Work>) -> bool {
         for f in w.added { own.insert(f.url.clone(), true) }
     }
     false
+}
+
+/// Fails if a file that was written for the transactions `os` is gone. A commit would leave a table that can't be read.
+pub fn check_files(os: Vec<Open>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for o in os {
+        if o.held.len() == 0 || o.held[0].commits == 0 { continue }
+        let gone: str = "files that the transaction wrote for ${std.text.join(o.name, ".")} are gone, most likely removed by remove_orphan_files, which takes files older than a day for left over. Nothing was changed"
+        let _ = pool.sizes(o.held[0].files) catch { e => if objstore.is_absent(e) { fail .Wrong { what: move gone } } else { fail store_error(e) } }
+    }
 }
 
 /// Removes the files of transactions that came to nothing.

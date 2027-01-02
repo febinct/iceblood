@@ -54,6 +54,8 @@ pub enum StoreError {
     BadUrl { url: str }
     /// `kind` is absent only for a provider that supplies no OS error.
     Local { path: str, kind: Option<std.sys.IoKind> = .None }
+    /// Another file has taken the place of a local one since the statement looked at it: see [[open_version]].
+    Replaced { path: str }
     /// A file on this machine that can't be written, and why.
     Unwritten { path: str, kind: std.sys.IoKind }
     /// The credentials for a store can't be used.
@@ -70,6 +72,7 @@ pub fn error_text(e: StoreError) -> str {
         .Http { url, status } => "${if url.len() > 0 { shown_url(url) } else { "a read from the store" }}: ${fault_text(status)}",
         .BadUrl { url } => "bad URL ${shown_url(url)}",
         .Local { path, kind } => if kind is .Some(k) { "can't read $path: ${std.sys.IoKind.message(k)}" } else { "can't read $path" },
+        .Replaced { path } => "$path was replaced while the statement read it. Run the statement again",
         .Unwritten { path, kind } => "can't write $path: ${std.sys.IoKind.message(kind)}",
         .Credentials { what } | .Pattern { what } => what.clone(),
         .TooLarge { url } => "${shown_url(url)} grew larger than one object may be. Write several files instead",
@@ -140,6 +143,9 @@ pub struct StoreConfig {
     pub relay: bool = false,
     /// Whether the process has one thread, so that a companion only starts once whoever forks it waits.
     pub alone: bool = false,
+    /// The most decompressed pages that a unit of a scan borrows at once from the page cache. It copies the others out of it.
+    /// Borrows nest, so each takes stack.
+    pub most_lent: u64 = std.u64.MAX,
     /// The user's own credentials for the stores other than S3, and those of secrets, which come later.
     pub others: Vec<Grant> = [],
     /// The place of the user's own tables, or empty. What a catalog says about it doesn't count.
@@ -359,11 +365,12 @@ pub fn decode_part(s: str) -> str {
 pub fn is_local(url: str) -> bool { url.starts_with("file:") || !url.contains("://") }
 
 /// `url` for the version of the object whose ETag is `tag`. An object that may be replaced is read, and kept in
-/// memory, under such a name, so that no read mixes two versions. Without a strong tag any version will do.
-/// `turn` tells apart the places of a file that is read more than once, and is 0 for the first.
-pub fn pinned(url: str, tag: str, turn: u64) -> str {
+/// memory, under such a name, so that no read mixes two versions. Without a strong tag nothing of it is kept, and what was `seen`
+/// of the version, if it is given, tells another one where it can: see [[Marks]].
+/// `turn` tells apart the places of a file that is read more than once, and is 0 for the first. Without a strong tag it never is.
+pub fn pinned(url: str, tag: str, turn: u64, seen: str = "") -> str {
     let t: str = strong_tag(tag)
-    if turn > 0 { "$url\0$t\0$turn" } else if t.len() > 0 { "$url\0$t" } else { url.clone() }
+    if turn > 0 && t.len() == 0 && seen.len() > 0 { "$url\0\0$turn\0$seen" } else if turn > 0 { "$url\0$t\0$turn" } else if t.len() > 0 { "$url\0$t" } else { url.clone() }
 }
 
 /// The URL by which a scan reads this version of the file and no other: if the file has been replaced, the scan fails. For a local file,
@@ -390,6 +397,12 @@ priv fn split_pin(url: str) -> (str, str) {
     let at: u64 = url.find("\0") ?? { return (url.clone(), "") }
     let rest: str = url[at + 1..url.len()].clone()
     (url[0..at].clone(), rest[0..rest.find("\0") ?? rest.len()].clone())
+}
+
+/// What [[pinned]] was told that was seen of the version.
+priv fn split_seen(url: str) -> Option<Marks> {
+    let parts: Vec<str> = url.split("\0")
+    if parts.len() > 3 { seen_of(parts[3..].to_vec()) } else { .None }
 }
 
 /// Whether `url` carries a duplicate-occurrence `\0<turn>` suffix from [[pinned]].
