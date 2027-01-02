@@ -232,6 +232,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/heavy_keys.py 1 12 2200000
 sql-compare/heavy_buckets.py 1 12 2200000
 sql-compare/complete_groups.py 1 100
+sql-compare/stray_rows.py 1 30
 sql-compare/nested_complete.py 1 60
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
